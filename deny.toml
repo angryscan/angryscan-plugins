@@ -1,0 +1,39 @@
+# Permissive Apache-2.0 compatible dependency gate for Angry Data Scanner Plugins.
+# Note: SQLite crates are permitted here ONLY for external target database scanning connectors.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = [
+    { crate = "unrar", reason = "Non-OSI license; use BSD-2 libarchive extractor plugin for RAR" },
+    { crate = "unrar_sys", reason = "Non-OSI license; use BSD-2 libarchive extractor plugin for RAR" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
