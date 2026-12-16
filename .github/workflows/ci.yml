@@ -71,6 +71,12 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
+      - name: Build native cdylib libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --workspace --lib
+
       - name: Audit dynamic dependencies (ldd / otool)
         shell: bash
         run: |
@@ -91,4 +97,15 @@ jobs:
               exit 1
             fi
           done < <(find target/debug target/release -maxdepth 1 -type f \( -name 'libads_*.so' -o -name 'libads_*.dylib' \) -print0 2>/dev/null || true)
+          HAS_NATIVE_PLUGIN=0
+          while IFS= read -r -d '' manifest; do
+            if grep -Eq '^[[:space:]]*abi[[:space:]]*=[[:space:]]*"native-c-abi"' "$manifest"; then
+              HAS_NATIVE_PLUGIN=1
+              break
+            fi
+          done < <(find plugins -type f -name 'manifest.toml' -print0 2>/dev/null || true)
+          if [[ "$HAS_NATIVE_PLUGIN" -eq 1 && "$FOUND" -eq 0 ]]; then
+            echo "::error::Native C-ABI plugin manifest(s) found under plugins/, but no libads_*.so / libads_*.dylib artifacts were audited"
+            exit 1
+          fi
           echo "Dynamic link audit passed ($FOUND native plugin libraries checked)."

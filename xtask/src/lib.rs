@@ -27,12 +27,21 @@ pub const WASM_WIT_TARGET_TRIPLE: &str = "wasm32-wasip2";
 pub const WASM_CORE_BUILD_TARGET: &str = "wasm32-unknown-unknown";
 
 /// Generated Ed25519 keypair in hex and raw byte form.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeneratedKeypair {
     /// 32-byte Ed25519 secret seed.
     pub signing_key_bytes: [u8; 32],
     /// 32-byte Ed25519 public verifying key.
     pub verifying_key_bytes: [u8; 32],
+}
+
+impl std::fmt::Debug for GeneratedKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedKeypair")
+            .field("signing_key_bytes", &"<redacted>")
+            .field("verifying_key_bytes", &self.verifying_key_bytes)
+            .finish()
+    }
 }
 
 impl GeneratedKeypair {
@@ -73,7 +82,7 @@ pub struct ModulePackageInput {
 }
 
 /// Options for building and signing an `.adsbundle` archive.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BundleBuildOptions {
     /// Workspace root directory (`angryscan-plugins`).
     pub workspace_root: PathBuf,
@@ -89,6 +98,20 @@ pub struct BundleBuildOptions {
     pub generated_at: Option<String>,
     /// Whether to run `wasm-tools validate --features component-model` on built `.wasm` artifacts.
     pub validate_wasm: bool,
+}
+
+impl std::fmt::Debug for BundleBuildOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BundleBuildOptions")
+            .field("workspace_root", &self.workspace_root)
+            .field("output_path", &self.output_path)
+            .field("release", &self.release)
+            .field("modules", &self.modules)
+            .field("signing_key_bytes", &"<redacted>")
+            .field("generated_at", &self.generated_at)
+            .field("validate_wasm", &self.validate_wasm)
+            .finish()
+    }
 }
 
 /// Result summary returned after building and signing an `.adsbundle`.
@@ -268,6 +291,26 @@ fn split_companion_spec(raw: &str) -> Option<(&str, &str)> {
     Some((left, right))
 }
 
+fn validate_primary_filename(filename: &str) -> Result<(), String> {
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || !filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("invalid primary artifact filename '{filename}'"));
+    }
+    if filename.eq_ignore_ascii_case("bundle-index.json")
+        || filename.eq_ignore_ascii_case("bundle-index.sig")
+    {
+        return Err(format!(
+            "primary artifact filename '{filename}' uses reserved bundle-index name"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_install_relpath(relpath: &str) -> Result<(), String> {
     if relpath.is_empty()
         || relpath.starts_with('/')
@@ -289,6 +332,44 @@ fn validate_install_relpath(relpath: &str) -> Result<(), String> {
         return Err(format!(
             "companion install_relpath '{relpath}' uses reserved bundle-index name"
         ));
+    }
+    Ok(())
+}
+
+fn register_module_target_path(
+    module_id: &str,
+    primary_filename: &str,
+    install_relpath: &str,
+    seen_relpaths: &mut BTreeSet<String>,
+    dir_prefixes: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    validate_install_relpath(install_relpath)?;
+    if install_relpath == primary_filename {
+        return Err(format!(
+            "companion install_relpath '{install_relpath}' collides with primary artifact filename '{primary_filename}' for module '{module_id}'"
+        ));
+    }
+    if !seen_relpaths.insert(install_relpath.to_owned()) {
+        return Err(format!(
+            "duplicate companion install_relpath '{install_relpath}' for module '{module_id}'"
+        ));
+    }
+    if dir_prefixes.contains(install_relpath) {
+        return Err(format!(
+            "companion install_relpath '{install_relpath}' conflicts with directory prefix in module '{module_id}'"
+        ));
+    }
+    let mut prefix_end = 0;
+    while let Some(slash_offset) = install_relpath[prefix_end..].find('/') {
+        let slash_idx = prefix_end + slash_offset;
+        let prefix = &install_relpath[..slash_idx];
+        if seen_relpaths.contains(prefix) {
+            return Err(format!(
+                "companion install_relpath '{install_relpath}' conflicts with file '{prefix}' in module '{module_id}'"
+            ));
+        }
+        dir_prefixes.insert(prefix.to_owned());
+        prefix_end = slash_idx + 1;
     }
     Ok(())
 }
@@ -692,6 +773,7 @@ fn prepare_module_entry(
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("invalid artifact filename '{}'", primary_path.display()))?
         .to_owned();
+    validate_primary_filename(&primary_filename)?;
     if !used_artifact_names.insert(primary_filename.clone()) {
         return Err(format!(
             "duplicate artifact filename '{primary_filename}' across modules"
@@ -706,14 +788,16 @@ fn prepare_module_entry(
 
     let mut index_companions = Vec::with_capacity(all_companions.len());
     let mut seen_relpaths = BTreeSet::new();
+    let mut dir_prefixes = BTreeSet::new();
+    seen_relpaths.insert(primary_filename.clone());
     for comp in all_companions {
-        validate_install_relpath(&comp.install_relpath)?;
-        if !seen_relpaths.insert(comp.install_relpath.clone()) {
-            return Err(format!(
-                "duplicate companion install_relpath '{}' for module '{}'",
-                comp.install_relpath, manifest.id
-            ));
-        }
+        register_module_target_path(
+            &manifest.id,
+            &primary_filename,
+            &comp.install_relpath,
+            &mut seen_relpaths,
+            &mut dir_prefixes,
+        )?;
         if !comp.source_path.is_file() {
             return Err(format!(
                 "companion file '{}' does not exist",
@@ -882,10 +966,20 @@ fn sha256_and_size(path: &Path) -> Result<(String, u64), String> {
 }
 
 fn resolve_cargo_target_dir(workspace_root: &Path) -> PathBuf {
-    if let Ok(dir) = std::env::var("CARGO_TARGET_DIR")
+    let env_dir = std::env::var("CARGO_TARGET_DIR").ok();
+    resolve_cargo_target_dir_from(workspace_root, env_dir.as_deref())
+}
+
+fn resolve_cargo_target_dir_from(workspace_root: &Path, env_dir: Option<&str>) -> PathBuf {
+    if let Some(dir) = env_dir
         && !dir.is_empty()
     {
-        return PathBuf::from(dir);
+        let p = PathBuf::from(dir);
+        return if p.is_absolute() {
+            p
+        } else {
+            workspace_root.join(p)
+        };
     }
     workspace_root.join("target")
 }
@@ -1139,6 +1233,244 @@ requires_random_access = true
         assert!(
             !wit_text.contains("import wasi:"),
             "WASM component must not import WASI interfaces for WasmSandbox compatibility:\n{wit_text}"
+        );
+    }
+
+    #[test]
+    fn debug_redacts_signing_key_bytes() {
+        let secret = [0xA5_u8; 32];
+        let verifying = [0x11_u8; 32];
+        let pair = GeneratedKeypair {
+            signing_key_bytes: secret,
+            verifying_key_bytes: verifying,
+        };
+        let pair_dbg = format!("{pair:?}");
+        assert!(
+            pair_dbg.contains("<redacted>"),
+            "GeneratedKeypair Debug must contain <redacted>: {pair_dbg}"
+        );
+        assert!(
+            !pair_dbg.contains("165"),
+            "GeneratedKeypair Debug must not leak secret byte values: {pair_dbg}"
+        );
+
+        let opts = BundleBuildOptions {
+            workspace_root: PathBuf::from("/tmp/ws"),
+            output_path: PathBuf::from("/tmp/out.adsbundle"),
+            release: false,
+            modules: Vec::new(),
+            signing_key_bytes: secret,
+            generated_at: Some(String::from("2026-01-01T00:00:00Z")),
+            validate_wasm: false,
+        };
+        let opts_dbg = format!("{opts:?}");
+        assert!(
+            opts_dbg.contains("<redacted>"),
+            "BundleBuildOptions Debug must contain <redacted>: {opts_dbg}"
+        );
+        assert!(
+            !opts_dbg.contains("165"),
+            "BundleBuildOptions Debug must not leak secret byte values: {opts_dbg}"
+        );
+    }
+
+    fn write_synthetic_plugin_dir(dir: &Path) {
+        fs::create_dir_all(dir.join("locales")).expect("mkdir locales");
+        fs::write(
+            dir.join("manifest.toml"),
+            r#"id = "ads-extractor-test-mod"
+version = "0.1.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <2.0.0"
+capabilities = ["extract.stream"]
+isolation = "out-of-process"
+
+[extractor]
+format_name = "test"
+requires_random_access = false
+"#,
+        )
+        .expect("write manifest");
+        fs::write(dir.join("locales/en.ftl"), "title = Test\n").expect("write ftl");
+    }
+
+    #[test]
+    fn rejects_invalid_primary_filename() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mod_dir = tmp.path().join("mod");
+        write_synthetic_plugin_dir(&mod_dir);
+        let keypair = generate_keypair().expect("keygen");
+
+        for bad_name in [
+            "bad name.so",
+            "bundle-index.json",
+            "bundle-index.sig",
+            "BUNDLE-INDEX.JSON",
+        ] {
+            let bad_artifact = tmp.path().join(bad_name);
+            fs::write(&bad_artifact, b"FAKE").expect("write artifact");
+            let res = build_and_sign_bundle(&BundleBuildOptions {
+                workspace_root: tmp.path().to_path_buf(),
+                output_path: tmp.path().join("out.adsbundle"),
+                release: false,
+                modules: vec![ModulePackageInput {
+                    plugin_dir: mod_dir.clone(),
+                    artifact_path: Some(bad_artifact),
+                    target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                    extra_companions: Vec::new(),
+                }],
+                signing_key_bytes: keypair.signing_key_bytes,
+                generated_at: Some(String::from("2026-01-01T00:00:00Z")),
+                validate_wasm: false,
+            });
+            assert!(
+                res.is_err(),
+                "expected invalid primary_filename '{bad_name}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_companion_colliding_with_primary_filename() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mod_dir = tmp.path().join("mod");
+        write_synthetic_plugin_dir(&mod_dir);
+        let keypair = generate_keypair().expect("keygen");
+
+        let primary = tmp.path().join("libads_test.so");
+        fs::write(&primary, b"PRIMARY").expect("write primary");
+        let extra = tmp.path().join("extra.bin");
+        fs::write(&extra, b"EXTRA").expect("write extra");
+
+        let res = build_and_sign_bundle(&BundleBuildOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            output_path: tmp.path().join("out.adsbundle"),
+            release: false,
+            modules: vec![ModulePackageInput {
+                plugin_dir: mod_dir,
+                artifact_path: Some(primary),
+                target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                extra_companions: vec![CompanionSpec {
+                    source_path: extra,
+                    install_relpath: String::from("libads_test.so"),
+                }],
+            }],
+            signing_key_bytes: keypair.signing_key_bytes,
+            generated_at: Some(String::from("2026-01-01T00:00:00Z")),
+            validate_wasm: false,
+        });
+        assert!(
+            res.is_err(),
+            "expected companion colliding with primary_filename to be rejected"
+        );
+    }
+
+    #[test]
+    fn rejects_file_directory_prefix_conflicts_in_module() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mod_dir = tmp.path().join("mod");
+        write_synthetic_plugin_dir(&mod_dir);
+        let keypair = generate_keypair().expect("keygen");
+
+        let primary = tmp.path().join("libads_test.so");
+        fs::write(&primary, b"PRIMARY").expect("write primary");
+        let extra_a = tmp.path().join("a.bin");
+        fs::write(&extra_a, b"A").expect("write a");
+        let extra_b = tmp.path().join("b.bin");
+        fs::write(&extra_b, b"B").expect("write b");
+
+        // Conflict with existing standard companion `locales/en.ftl` via file `locales`.
+        let res_existing_dir = build_and_sign_bundle(&BundleBuildOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            output_path: tmp.path().join("out1.adsbundle"),
+            release: false,
+            modules: vec![ModulePackageInput {
+                plugin_dir: mod_dir.clone(),
+                artifact_path: Some(primary.clone()),
+                target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                extra_companions: vec![CompanionSpec {
+                    source_path: extra_a.clone(),
+                    install_relpath: String::from("locales"),
+                }],
+            }],
+            signing_key_bytes: keypair.signing_key_bytes,
+            generated_at: Some(String::from("2026-01-01T00:00:00Z")),
+            validate_wasm: false,
+        });
+        assert!(
+            res_existing_dir.is_err(),
+            "expected file 'locales' conflicting with 'locales/en.ftl' to be rejected"
+        );
+
+        // Conflict in reverse order: file `data` followed by `data/sub.txt`.
+        let res_file_then_dir = build_and_sign_bundle(&BundleBuildOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            output_path: tmp.path().join("out2.adsbundle"),
+            release: false,
+            modules: vec![ModulePackageInput {
+                plugin_dir: mod_dir,
+                artifact_path: Some(primary),
+                target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                extra_companions: vec![
+                    CompanionSpec {
+                        source_path: extra_a,
+                        install_relpath: String::from("data"),
+                    },
+                    CompanionSpec {
+                        source_path: extra_b,
+                        install_relpath: String::from("data/sub.txt"),
+                    },
+                ],
+            }],
+            signing_key_bytes: keypair.signing_key_bytes,
+            generated_at: Some(String::from("2026-01-01T00:00:00Z")),
+            validate_wasm: false,
+        });
+        assert!(
+            res_file_then_dir.is_err(),
+            "expected 'data/sub.txt' conflicting with file 'data' to be rejected"
+        );
+    }
+
+    #[test]
+    fn validate_primary_filename_rejects_dots_and_invalid_chars() {
+        assert!(validate_primary_filename("libads_test-1.0.so").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "bad name.so",
+            "foo/bar.so",
+            "bundle-index.json",
+            "bundle-index.sig",
+        ] {
+            assert!(
+                validate_primary_filename(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_relative_cargo_target_dir_against_workspace_root() {
+        let ws = Path::new("/tmp/workspace");
+        assert_eq!(
+            resolve_cargo_target_dir_from(ws, None),
+            PathBuf::from("/tmp/workspace/target")
+        );
+        assert_eq!(
+            resolve_cargo_target_dir_from(ws, Some("")),
+            PathBuf::from("/tmp/workspace/target")
+        );
+        assert_eq!(
+            resolve_cargo_target_dir_from(ws, Some("custom-target")),
+            PathBuf::from("/tmp/workspace/custom-target")
+        );
+        assert_eq!(
+            resolve_cargo_target_dir_from(ws, Some("/abs/target")),
+            PathBuf::from("/abs/target")
         );
     }
 }

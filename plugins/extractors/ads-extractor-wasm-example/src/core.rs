@@ -379,8 +379,10 @@ impl EngineState {
             })),
             CoreLocator::FileByteRange { start, end } => {
                 let bytes = parsed.text.as_bytes();
-                let start_idx = usize::try_from(start).unwrap_or(bytes.len());
-                let end_idx = usize::try_from(end).unwrap_or(bytes.len());
+                let (Ok(start_idx), Ok(end_idx)) = (usize::try_from(start), usize::try_from(end))
+                else {
+                    return Ok(None);
+                };
                 if start_idx > end_idx || end_idx > bytes.len() {
                     return Ok(None);
                 }
@@ -596,5 +598,32 @@ mod tests {
         .expect("resolve_locator_text")
         .expect("range should resolve");
         assert_eq!(resolved.text, "мир");
+    }
+
+    #[test]
+    fn resolve_locator_text_returns_none_for_out_of_range_u64_bounds() {
+        let doc = b"ADSEX1\nTEXT:hello\n";
+        assert_eq!(
+            EngineState::resolve_locator_text(
+                doc,
+                &[CoreLocator::FileByteRange {
+                    start: u64::MAX,
+                    end: u64::MAX,
+                }],
+            )
+            .expect("resolve_locator_text"),
+            None
+        );
+        assert_eq!(
+            EngineState::resolve_locator_text(
+                doc,
+                &[CoreLocator::FileByteRange {
+                    start: 0,
+                    end: u64::MAX,
+                }],
+            )
+            .expect("resolve_locator_text"),
+            None
+        );
     }
 }
