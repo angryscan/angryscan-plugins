@@ -8,28 +8,87 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  PDFIUM_TAG: "chromium/8206"
+  PDFIUM_LINUX_X64_URL: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-linux-x64.tgz"
+  PDFIUM_LINUX_X64_SHA256: "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89"
 
 jobs:
   license-and-rust:
-    name: License Gate, Clippy & Tests
+    name: License Gate, Clippy, Tests & Dynamic Link Audit
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: angryscan-plugins
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout angryscan-plugins
+        uses: actions/checkout@v7
+        with:
+          path: angryscan-plugins
+
+      - name: Checkout sibling angryscan core
+        uses: actions/checkout@v7
+        with:
+          repository: angryscan/angryscan
+          path: angryscan
+
+      - name: Setup Rust toolchain (stable + wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-tools
+        uses: taiki-e/install-action@wasm-tools
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: angryscan-plugins
+
+      - name: Download pinned non-V8/non-XFA libpdfium (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PDFIUM_DIR="$RUNNER_TEMP/pdfium"
+          mkdir -p "$PDFIUM_DIR"
+          curl -fsSL "$PDFIUM_LINUX_X64_URL" -o "$PDFIUM_DIR/pdfium-linux-x64.tgz"
+          echo "$PDFIUM_LINUX_X64_SHA256  $PDFIUM_DIR/pdfium-linux-x64.tgz" | sha256sum -c -
+          tar -xzf "$PDFIUM_DIR/pdfium-linux-x64.tgz" -C "$PDFIUM_DIR"
+          echo "ADS_PDFIUM_LIB_DIR=$PDFIUM_DIR/lib" >> "$GITHUB_ENV"
+
       - name: Check licenses and bans
-        if: hashFiles('Cargo.toml') != ''
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans
+          manifest-path: angryscan-plugins/Cargo.toml
+          arguments: --all-features --config angryscan-plugins/deny.toml
+
       - name: Format, clippy & tests
+        shell: bash
         run: |
-          if [ -f Cargo.toml ]; then
-            cargo fmt --all -- --check
-            cargo clippy --workspace --all-targets -- -D warnings
-            cargo test --workspace
-          else
-            echo "No Cargo workspace yet; skipping."
-          fi
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Audit dynamic dependencies (ldd / otool)
+        shell: bash
+        run: |
+          set -euo pipefail
+          FORBIDDEN_PATTERN='liblzo2|libnettle|nettle|libacl|libunrar'
+          FOUND=0
+          while IFS= read -r -d '' lib; do
+            FOUND=$((FOUND + 1))
+            echo "Auditing $lib"
+            if [[ "$RUNNER_OS" == "macOS" ]]; then
+              DEPS="$(otool -L "$lib")"
+            else
+              DEPS="$(ldd "$lib")"
+            fi
+            echo "$DEPS"
+            if echo "$DEPS" | grep -Eiq "$FORBIDDEN_PATTERN"; then
+              echo "::error::Forbidden GPL/LGPL/non-OSI dynamic dependency detected in $lib"
+              exit 1
+            fi
+          done < <(find target/debug target/release -maxdepth 1 -type f \( -name 'libads_*.so' -o -name 'libads_*.dylib' \) -print0 2>/dev/null || true)
+          echo "Dynamic link audit passed ($FOUND native plugin libraries checked)."

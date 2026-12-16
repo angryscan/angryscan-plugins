@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "max_chunk_bytes": {
+      "type": "integer",
+      "minimum": 64,
+      "maximum": 1048576,
+      "default": 65536,
+      "title": "Maximum chunk size (bytes)",
+      "description": "Upper bound on bytes emitted per text or child stream chunk.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-chunk-bytes"
+    },
+    "emit_child_stream": {
+      "type": "boolean",
+      "default": true,
+      "title": "Emit nested child stream",
+      "description": "When enabled, embedded child payloads are emitted as streaming child-open/child-chunk/child-finish events.",
+      "x-ads-widget": "toggle",
+      "x-ads-i18n-key": "emit-child-stream"
+    }
+  }
+}

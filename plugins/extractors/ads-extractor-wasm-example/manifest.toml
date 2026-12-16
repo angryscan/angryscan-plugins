@@ -1,0 +1,21 @@
+id = "ads-extractor-wasm-example"
+version = "0.1.0"
+kind = "extractor"
+abi = "wasm-wit"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <2.0.0"
+capabilities = ["extract.stream", "extract.container", "reveal.resolve"]
+description = "Reference WASM Component Model (ads:plugin@1.2.0) streaming extractor."
+
+[extractor]
+format_name = "adswasm_example"
+supported_formats = ["adswasm_example"]
+extensions = ["adsex"]
+mime_types = ["application/x-ads-wasm-example"]
+priority = 100
+is_container = true
+supports_fast_scan = false
+supports_structured_records = false
+supports_random_access_striping = false
+requires_random_access = false
+supports_reveal_resolve = true
