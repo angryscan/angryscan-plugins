@@ -49,6 +49,7 @@ fn main() {
         .define("ENABLE_PCRE2POSIX", "OFF")
         .define("ENABLE_CNG", "OFF")
         .define("ENABLE_WIN32_XMLLITE", "OFF")
+        .define("LIBMD_FOUND", "FALSE")
         // Permissive compression codecs (CMake enables whichever are installed on the host):
         .define("ENABLE_ZLIB", "ON")
         .define("ENABLE_BZip2", "ON")

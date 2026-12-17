@@ -63,7 +63,7 @@ jobs:
         id: cache-libarchive
         uses: actions/cache@v4
         with:
-          path: ~/.cache/angryscan-libarchive/libarchive-3.8.1
+          path: ~/.cache/angryscan-libarchive/libarchive-${{ env.LIBARCHIVE_VERSION }}
           key: libarchive-${{ env.LIBARCHIVE_VERSION }}-${{ env.LIBARCHIVE_TARBALL_SHA256 }}
 
       - name: Download pinned BSD-2 libarchive (SHA-256 verified)
@@ -107,30 +107,60 @@ jobs:
         run: |
           set -euo pipefail
           FORBIDDEN_PATTERN='liblzo2|libnettle|nettle|libacl|libunrar'
-          FOUND=0
-          while IFS= read -r -d '' lib; do
-            FOUND=$((FOUND + 1))
-            echo "Auditing $lib"
-            if [[ "$RUNNER_OS" == "macOS" ]]; then
-              DEPS="$(otool -L "$lib")"
-            else
-              DEPS="$(ldd "$lib")"
+          if [[ "${RUNNER_OS:-Linux}" == "macOS" ]]; then
+            LIB_EXT="dylib"
+          else
+            LIB_EXT="so"
+          fi
+          AUDITED=0
+          while IFS= read -r -d '' manifest; do
+            if ! grep -Eq '^[[:space:]]*abi[[:space:]]*=[[:space:]]*"native-c-abi"' "$manifest"; then
+              continue
             fi
-            echo "$DEPS"
-            if echo "$DEPS" | grep -Eiq "$FORBIDDEN_PATTERN"; then
-              echo "::error::Forbidden GPL/LGPL/non-OSI dynamic dependency detected in $lib"
+            PLUGIN_DIR="$(dirname "$manifest")"
+            CARGO_TOML="$PLUGIN_DIR/Cargo.toml"
+            if [[ ! -f "$CARGO_TOML" ]]; then
+              echo "::error::Missing Cargo.toml next to native-c-abi manifest $manifest"
               exit 1
             fi
-          done < <(find target/debug target/release -maxdepth 1 -type f \( -name 'libads_*.so' -o -name 'libads_*.dylib' \) -print0 2>/dev/null || true)
-          HAS_NATIVE_PLUGIN=0
-          while IFS= read -r -d '' manifest; do
-            if grep -Eq '^[[:space:]]*abi[[:space:]]*=[[:space:]]*"native-c-abi"' "$manifest"; then
-              HAS_NATIVE_PLUGIN=1
-              break
+            PKG_NAME="$(awk '
+              /^\[package\][[:space:]]*$/ { in_pkg = 1; next }
+              /^\[/ { in_pkg = 0 }
+              in_pkg && /^[[:space:]]*name[[:space:]]*=/ {
+                sub(/^[^"]*"/, "")
+                sub(/".*$/, "")
+                print
+                exit
+              }
+            ' "$CARGO_TOML")"
+            if [[ -z "$PKG_NAME" ]]; then
+              echo "::error::Could not extract [package].name from $CARGO_TOML"
+              exit 1
+            fi
+            CRATE_STEM="${PKG_NAME//-/_}"
+            EXPECTED_LIB="lib${CRATE_STEM}.${LIB_EXT}"
+            MATCHED_FOR_PLUGIN=0
+            for PROFILE_DIR in target/debug target/release; do
+              LIB_PATH="$PROFILE_DIR/$EXPECTED_LIB"
+              if [[ -f "$LIB_PATH" ]]; then
+                MATCHED_FOR_PLUGIN=$((MATCHED_FOR_PLUGIN + 1))
+                AUDITED=$((AUDITED + 1))
+                echo "Auditing $LIB_PATH (for $PKG_NAME)"
+                if [[ "${RUNNER_OS:-Linux}" == "macOS" ]]; then
+                  DEPS="$(otool -L "$LIB_PATH")"
+                else
+                  DEPS="$(ldd "$LIB_PATH")"
+                fi
+                echo "$DEPS"
+                if echo "$DEPS" | grep -Eiq "$FORBIDDEN_PATTERN"; then
+                  echo "::error::Forbidden GPL/LGPL/non-OSI dynamic dependency detected in $LIB_PATH"
+                  exit 1
+                fi
+              fi
+            done
+            if [[ "$MATCHED_FOR_PLUGIN" -eq 0 ]]; then
+              echo "::error::Expected native-c-abi artifact $EXPECTED_LIB for $PKG_NAME ($manifest) not found under target/debug or target/release"
+              exit 1
             fi
           done < <(find plugins -type f -name 'manifest.toml' -print0 2>/dev/null || true)
-          if [[ "$HAS_NATIVE_PLUGIN" -eq 1 && "$FOUND" -eq 0 ]]; then
-            echo "::error::Native C-ABI plugin manifest(s) found under plugins/, but no libads_*.so / libads_*.dylib artifacts were audited"
-            exit 1
-          fi
-          echo "Dynamic link audit passed ($FOUND native plugin libraries checked)."
+          echo "Dynamic link audit passed ($AUDITED native plugin libraries checked)."

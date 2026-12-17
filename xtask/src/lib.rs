@@ -1099,6 +1099,23 @@ pub fn fetch_libarchive(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
         return Ok(target_dir);
     }
 
+    if target_dir.exists() {
+        if !target_dir.is_dir() {
+            return Err(format!(
+                "target path '{}' already exists and is not a directory",
+                target_dir.display()
+            ));
+        }
+        let mut entries = fs::read_dir(&target_dir)
+            .map_err(|err| format!("failed to read '{}': {err}", target_dir.display()))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "target directory '{}' already exists, is not a valid libarchive source tree, and is not empty; refusing to overwrite",
+                target_dir.display()
+            ));
+        }
+    }
+
     let parent_dir = target_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1145,9 +1162,9 @@ pub fn fetch_libarchive(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
     }
 
     if target_dir.exists() {
-        fs::remove_dir_all(&target_dir).map_err(|err| {
+        fs::remove_dir(&target_dir).map_err(|err| {
             format!(
-                "failed to remove incomplete target '{}': {err}",
+                "failed to remove empty target directory '{}': {err}",
                 target_dir.display()
             )
         })?;
@@ -1700,5 +1717,25 @@ requires_random_access = false
         fs::create_dir_all(cached.join("libarchive")).expect("mkdir");
         fs::write(cached.join("CMakeLists.txt"), b"# cached\n").expect("write");
         assert_eq!(fetch_libarchive(Some(&cached)).expect("idempotent"), cached);
+    }
+
+    #[test]
+    fn fetch_libarchive_refuses_non_empty_unrelated_directory() {
+        let tmp = TempDir::new().expect("tempdir");
+        let unrelated = tmp.path().join("user-data");
+        fs::create_dir_all(&unrelated).expect("mkdir");
+        let sentinel = unrelated.join("important.txt");
+        fs::write(&sentinel, b"do not delete").expect("write sentinel");
+
+        let err = fetch_libarchive(Some(&unrelated))
+            .expect_err("fetch_libarchive must refuse non-empty unrelated directory");
+        assert!(
+            err.contains("not empty"),
+            "expected error mentioning non-empty directory, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&sentinel).expect("sentinel preserved"),
+            b"do not delete"
+        );
     }
 }

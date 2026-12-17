@@ -172,7 +172,9 @@ impl ExtractorPlugin for LibarchiveExtractor {
             let entry = match reader.next_entry() {
                 Ok(Some(entry)) => entry,
                 Ok(None) => break,
-                Err(_) if emitted_entries == 0 && reader.has_encrypted_entries() => {
+                Err(err)
+                    if should_skip_encrypted_read_error(&err, sink, emitted_entries, &reader) =>
+                {
                     return skip_encrypted(sink);
                 }
                 Err(err) => return Err(err),
@@ -182,20 +184,17 @@ impl ExtractorPlugin for LibarchiveExtractor {
                 detected_format = reader.detected_format();
             }
 
-            if entry.is_encrypted || reader.has_encrypted_entries() {
-                saw_encrypted = true;
-                if emitted_entries == 0 {
-                    return skip_encrypted(sink);
-                }
-                reader.skip_entry_data()?;
-                continue;
-            }
-
             entries_seen = entries_seen.saturating_add(1);
             if ctx.limits.max_entries > 0 && entries_seen > ctx.limits.max_entries {
                 return Err(SdkError::resource_limit(
                     "archive entry count exceeds AntiBombLimits::max_entries",
                 ));
+            }
+
+            if entry.is_encrypted {
+                saw_encrypted = true;
+                reader.skip_entry_data()?;
+                continue;
             }
 
             if !entry.is_regular_file {
@@ -233,10 +232,14 @@ impl ExtractorPlugin for LibarchiveExtractor {
                 &mut io_buf,
             ) {
                 Ok(bytes) => bytes,
-                Err(_) if emitted_entries == 0 && reader.has_encrypted_entries() => {
+                Err(StreamEntryError::ArchiveRead(err))
+                    if should_skip_encrypted_read_error(&err, sink, emitted_entries, &reader) =>
+                {
                     return skip_encrypted(sink);
                 }
-                Err(err) => return Err(err),
+                Err(StreamEntryError::ArchiveRead(err) | StreamEntryError::Other(err)) => {
+                    return Err(err);
+                }
             };
             sink.emit_progress(entry_bytes, Some("entries"), entries_seen, None)?;
             emitted_entries = emitted_entries.saturating_add(1);
@@ -328,11 +331,28 @@ impl ExtractorPlugin for LibarchiveExtractor {
     }
 }
 
+fn should_skip_encrypted_read_error(
+    err: &SdkError,
+    sink: &ExtractorSink<'_>,
+    emitted_entries: u64,
+    reader: &ArchiveReader<'_, '_>,
+) -> bool {
+    !sink.is_cancelled()
+        && err.status() == ads_plugin_sdk::ADS_ERR_IO
+        && emitted_entries == 0
+        && reader.has_encrypted_entries()
+}
+
 fn skip_encrypted(sink: &mut ExtractorSink<'_>) -> SdkResult<ExtractOutcome> {
     sink.skip(ADS_SKIP_REASON_ENCRYPTED)?;
     Ok(ExtractOutcome::Skipped {
         reason_code: ADS_SKIP_REASON_ENCRYPTED,
     })
+}
+
+enum StreamEntryError {
+    ArchiveRead(SdkError),
+    Other(SdkError),
 }
 
 fn stream_entry_into_child(
@@ -343,21 +363,23 @@ fn stream_entry_into_child(
     limits: AntiBombLimits,
     cumulative_expanded: &mut u64,
     io_buf: &mut [u8],
-) -> SdkResult<u64> {
+) -> Result<u64, StreamEntryError> {
     let mut entry_bytes = 0u64;
-    let mut child = sink.open_child_stream_v2(
-        clean_path,
-        known_len,
-        Some(LocatorSegment::ArchiveEntry { path: clean_path }),
-        None,
-    )?;
+    let mut child = sink
+        .open_child_stream_v2(
+            clean_path,
+            known_len,
+            Some(LocatorSegment::ArchiveEntry { path: clean_path }),
+            None,
+        )
+        .map_err(StreamEntryError::Other)?;
 
     loop {
         let n = match reader.read_entry_data(io_buf) {
             Ok(n) => n,
             Err(err) => {
                 child.abort();
-                return Err(err);
+                return Err(StreamEntryError::ArchiveRead(err));
             }
         };
         if n == 0 {
@@ -373,16 +395,16 @@ fn stream_entry_into_child(
             limits,
         ) {
             child.abort();
-            return Err(err);
+            return Err(StreamEntryError::Other(err));
         }
 
         if let Err(err) = child.write(&io_buf[..n]) {
             child.abort();
-            return Err(err);
+            return Err(StreamEntryError::Other(err));
         }
     }
 
-    child.finish()?;
+    child.finish().map_err(StreamEntryError::Other)?;
     Ok(entry_bytes)
 }
 
@@ -496,7 +518,7 @@ struct CallbackState<'a, 'b> {
 
 struct ArchiveReader<'a, 'b> {
     raw: *mut ffi::Archive,
-    state: Box<CallbackState<'a, 'b>>,
+    state: *mut CallbackState<'a, 'b>,
 }
 
 impl<'a, 'b> ArchiveReader<'a, 'b> {
@@ -504,22 +526,23 @@ impl<'a, 'b> ArchiveReader<'a, 'b> {
     fn open(source: &'a mut ExtractorSource<'b>, chunk_size: usize) -> SdkResult<Self> {
         let total_len = source.total_len();
         let random_access = source.is_random_access();
-        let state = Box::new(CallbackState {
+
+        // SAFETY: All libarchive calls check return codes; `raw` and `state` are freed in `Drop`.
+        let raw = unsafe { ffi::archive_read_new() };
+        if raw.is_null() {
+            return Err(SdkError::resource_limit("archive_read_new returned NULL"));
+        }
+
+        let state = Box::into_raw(Box::new(CallbackState {
             source,
             pos: 0,
             total_len,
             random_access,
             total_bytes_read: 0,
             buf: vec![0u8; chunk_size],
-        });
+        }));
 
-        // SAFETY: All libarchive calls check return codes and free `raw` on any error via `Drop`.
-        let raw = unsafe { ffi::archive_read_new() };
-        if raw.is_null() {
-            return Err(SdkError::resource_limit("archive_read_new returned NULL"));
-        }
-
-        let mut reader = Self { raw, state };
+        let reader = Self { raw, state };
 
         // SAFETY: `reader.raw` is a valid non-null `struct archive*`.
         // Do not call `archive_read_support_filter_all` to prevent libarchive from spawning
@@ -556,10 +579,9 @@ impl<'a, 'b> ArchiveReader<'a, 'b> {
                 "support_format_7zip",
             )?;
 
-            let state_ptr = (&raw mut *reader.state).cast::<c_void>();
             check_la(
                 reader.raw,
-                ffi::archive_read_set_callback_data(reader.raw, state_ptr),
+                ffi::archive_read_set_callback_data(reader.raw, reader.state.cast::<c_void>()),
                 "set_callback_data",
             )?;
             check_la(
@@ -572,7 +594,7 @@ impl<'a, 'b> ArchiveReader<'a, 'b> {
                 ffi::archive_read_set_skip_callback(reader.raw, source_skip_callback),
                 "set_skip_callback",
             )?;
-            if reader.state.random_access && reader.state.total_len.is_some() {
+            if random_access && total_len.is_some() {
                 check_la(
                     reader.raw,
                     ffi::archive_read_set_seek_callback(reader.raw, source_seek_callback),
@@ -586,12 +608,13 @@ impl<'a, 'b> ArchiveReader<'a, 'b> {
         Ok(reader)
     }
 
+    #[allow(unsafe_code)]
     fn bytes_read_from_source(&self) -> u64 {
-        self.state
-            .total_len
-            .map_or(self.state.total_bytes_read, |len| {
-                self.state.total_bytes_read.min(len)
-            })
+        // SAFETY: `self.state` is a valid non-null pointer owned by `ArchiveReader`, and no
+        // libarchive FFI callback is executing while `&self` is borrowed here.
+        let (total_len, total_bytes_read) =
+            unsafe { ((*self.state).total_len, (*self.state).total_bytes_read) };
+        total_len.map_or(total_bytes_read, |len| total_bytes_read.min(len))
     }
 
     #[allow(unsafe_code)]
@@ -682,11 +705,18 @@ impl Drop for ArchiveReader<'_, '_> {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             // SAFETY: `self.raw` was created by `archive_read_new` and is freed strictly before
-            // `self.state` is dropped (Rust drops struct fields in declaration order: `raw`, then `state`).
+            // `self.state` so libarchive callbacks can never dereference freed memory.
             unsafe {
                 let _ = ffi::archive_read_free(self.raw);
             }
             self.raw = ptr::null_mut();
+        }
+        if !self.state.is_null() {
+            // SAFETY: `self.state` was allocated via `Box::into_raw` and `self.raw` is already freed.
+            unsafe {
+                drop(Box::from_raw(self.state));
+            }
+            self.state = ptr::null_mut();
         }
     }
 }
@@ -774,7 +804,7 @@ unsafe extern "C" fn source_read_callback(
     if client_data.is_null() || buffer.is_null() {
         return -1;
     }
-    // SAFETY: `client_data` points to `Box<CallbackState>` owned by `ArchiveReader`.
+    // SAFETY: `client_data` points to `CallbackState` allocated via `Box::into_raw` and owned by `ArchiveReader`.
     let state = unsafe { &mut *(client_data.cast::<CallbackState<'_, '_>>()) };
     let res = if state.random_access {
         state.source.read_at(state.pos, &mut state.buf)
@@ -805,7 +835,7 @@ unsafe extern "C" fn source_skip_callback(
     if client_data.is_null() || request <= 0 {
         return 0;
     }
-    // SAFETY: `client_data` points to `Box<CallbackState>` owned by `ArchiveReader`.
+    // SAFETY: `client_data` points to `CallbackState` allocated via `Box::into_raw` and owned by `ArchiveReader`.
     let state = unsafe { &mut *(client_data.cast::<CallbackState<'_, '_>>()) };
     let req_u64 = u64::try_from(request).unwrap_or(0);
     if state.random_access {
@@ -846,7 +876,7 @@ unsafe extern "C" fn source_seek_callback(
     if client_data.is_null() {
         return i64::from(ffi::ARCHIVE_FATAL);
     }
-    // SAFETY: `client_data` points to `Box<CallbackState>` owned by `ArchiveReader`.
+    // SAFETY: `client_data` points to `CallbackState` allocated via `Box::into_raw` and owned by `ArchiveReader`.
     let state = unsafe { &mut *(client_data.cast::<CallbackState<'_, '_>>()) };
     let Some(total_len) = state.total_len else {
         return i64::from(ffi::ARCHIVE_FATAL);
@@ -975,6 +1005,7 @@ mod tests {
         children: Rc<RefCell<Vec<RecordedChild>>>,
         progress_count: usize,
         skipped_reason: Option<u32>,
+        fail_open_child_with: Option<fn() -> SdkError>,
     }
 
     impl ExtractorSinkOps for RecordingSink {
@@ -1013,6 +1044,9 @@ mod tests {
             _known_len: Option<u64>,
             _locator: Option<LocatorSegment<'_>>,
         ) -> SdkResult<ChildStream<'b>> {
+            if let Some(make_err) = self.fail_open_child_with {
+                return Err(make_err());
+            }
             let mut list = self.children.borrow_mut();
             let idx = list.len();
             list.push(RecordedChild {
@@ -1112,6 +1146,15 @@ mod tests {
 
     /// Builds a valid uncompressed RAR5 archive with the given `(path, payload)` entries.
     fn build_rar5(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mixed: Vec<(&str, &[u8], bool)> = entries
+            .iter()
+            .map(|&(name, data)| (name, data, false))
+            .collect();
+        build_rar5_mixed(&mixed)
+    }
+
+    /// Builds a valid RAR5 archive where individual entries may carry an `EX_CRYPT` extra record.
+    fn build_rar5_mixed(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"Rar!\x1A\x07\x01\x00");
 
@@ -1122,10 +1165,35 @@ mod tests {
         push_rar5_vint(&mut main_hdr, 0); // archive flags
         push_rar5_block(&mut out, &main_hdr, &[]);
 
-        for (name, data) in entries {
+        for &(name, data, encrypted) in entries {
+            let mut extra = Vec::new();
+            if encrypted {
+                let mut rec = Vec::new();
+                push_rar5_vint(&mut rec, 0x01); // FHEXTRA_CRYPT
+                push_rar5_vint(&mut rec, 0); // encryption version (AES-256)
+                push_rar5_vint(&mut rec, 0); // encryption flags
+                rec.push(15); // KDF count
+                rec.extend_from_slice(&[0x22u8; 16]); // salt
+                rec.extend_from_slice(&[0x33u8; 16]); // IV
+                push_rar5_vint(&mut extra, rec.len() as u64);
+                extra.extend_from_slice(&rec);
+
+                // Include an empty EX_UOWNER record so libarchive's process_head_file_extra
+                // returns ARCHIVE_OK (matching real RAR5 encoders that emit EX_HTIME/EX_UOWNER).
+                let mut owner_rec = Vec::new();
+                push_rar5_vint(&mut owner_rec, 0x06); // EX_UOWNER
+                push_rar5_vint(&mut owner_rec, 0); // flags = 0
+                push_rar5_vint(&mut extra, owner_rec.len() as u64);
+                extra.extend_from_slice(&owner_rec);
+            }
+
             let mut fh = Vec::new();
             push_rar5_vint(&mut fh, 2); // header type = File
-            push_rar5_vint(&mut fh, 0x0002); // HFL_DATA
+            let hdr_flags = if encrypted { 0x0001 | 0x0002 } else { 0x0002 }; // HFL_EXTRA | HFL_DATA
+            push_rar5_vint(&mut fh, hdr_flags);
+            if encrypted {
+                push_rar5_vint(&mut fh, extra.len() as u64); // extra area size
+            }
             push_rar5_vint(&mut fh, data.len() as u64); // data size
             push_rar5_vint(&mut fh, 0x0004); // file flags: FFL_CRC32
             push_rar5_vint(&mut fh, data.len() as u64); // unpacked size
@@ -1136,6 +1204,7 @@ mod tests {
             push_rar5_vint(&mut fh, 1); // Host OS = Unix
             push_rar5_vint(&mut fh, name.len() as u64);
             fh.extend_from_slice(name.as_bytes());
+            fh.extend_from_slice(&extra);
             push_rar5_block(&mut out, &fh, data);
         }
 
@@ -1525,5 +1594,103 @@ mod tests {
             .resolve_archive_entry(&host, &mut src, "../secret.txt", out_child)
             .unwrap_err();
         assert_eq!(err.status(), SdkError::invalid_argument("").status());
+    }
+
+    #[test]
+    fn mixed_encrypted_and_plain_rar5_extracts_plain_entry() {
+        let host = HostContext::empty();
+        let plugin = LibarchiveExtractor::init(&host, b"{}").unwrap();
+
+        let mixed_rar = build_rar5_mixed(&[
+            ("locked.bin", &[0xAAu8; 32], true),
+            ("docs/plain.txt", b"Visible PII: 4532-0151-1283-0366", false),
+        ]);
+
+        let mut src_ops = MemSource::new(mixed_rar);
+        let mut src = ExtractorSource::new(&mut src_ops);
+        let mut sink_ops = RecordingSink::default();
+        let mut sink = ExtractorSink::new(&mut sink_ops);
+        let ctx = ExtractContext {
+            file_name: Some("mixed.rar"),
+            extension: Some("rar"),
+            mime_hint: Some("application/vnd.rar"),
+            read_plan: ReadPlan::Full,
+            limits: AntiBombLimits::default(),
+            max_cpu_threads: 1,
+        };
+
+        let outcome = plugin
+            .extract_stream_v2(&host, &mut src, &ctx, &mut sink)
+            .expect("mixed archive should extract unencrypted entries");
+        assert_eq!(
+            outcome,
+            ExtractOutcome::Completed {
+                estimated: false,
+                encoding: None,
+                detected_format: Some(String::from("rar")),
+            }
+        );
+        assert_eq!(sink_ops.skipped_reason, None);
+        let children = sink_ops.children.borrow();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].path, "docs/plain.txt");
+        assert!(children[0].finished);
+        assert_eq!(children[0].data, b"Visible PII: 4532-0151-1283-0366");
+    }
+
+    #[test]
+    fn mixed_archive_resource_limit_is_not_masked_as_skipped_encrypted() {
+        let host = HostContext::empty();
+        let plugin = LibarchiveExtractor::init(&host, b"{}").unwrap();
+
+        let base_ctx = ExtractContext {
+            file_name: Some("mixed.rar"),
+            extension: Some("rar"),
+            mime_hint: Some("application/vnd.rar"),
+            read_plan: ReadPlan::Full,
+            limits: AntiBombLimits::default(),
+            max_cpu_threads: 1,
+        };
+
+        // 1) max_entries counts encrypted entries before skipping them
+        let two_encrypted = build_rar5_mixed(&[
+            ("enc1.bin", &[0x11u8; 16], true),
+            ("enc2.bin", &[0x22u8; 16], true),
+        ]);
+        let mut src_ops = MemSource::new(two_encrypted);
+        let mut src = ExtractorSource::new(&mut src_ops);
+        let mut sink_ops = RecordingSink::default();
+        let mut sink = ExtractorSink::new(&mut sink_ops);
+        let max_entries_ctx = ExtractContext {
+            limits: AntiBombLimits {
+                max_entries: 1,
+                ..AntiBombLimits::default()
+            },
+            ..base_ctx
+        };
+        let err = plugin
+            .extract_stream_v2(&host, &mut src, &max_entries_ctx, &mut sink)
+            .unwrap_err();
+        assert_eq!(err.status(), ads_plugin_sdk::ADS_ERR_RESOURCE_LIMIT);
+        assert_eq!(sink_ops.skipped_reason, None);
+
+        // 2) ADS_ERR_RESOURCE_LIMIT from stream_entry_into_child after seeing an encrypted entry
+        // must NOT be converted to Skipped(Encrypted)
+        let mixed_rar = build_rar5_mixed(&[
+            ("locked.bin", &[0xAAu8; 32], true),
+            ("plain.txt", b"payload", false),
+        ]);
+        let mut src_ops2 = MemSource::new(mixed_rar);
+        let mut src2 = ExtractorSource::new(&mut src_ops2);
+        let mut sink_ops2 = RecordingSink {
+            fail_open_child_with: Some(|| SdkError::resource_limit("bomb limit reached")),
+            ..RecordingSink::default()
+        };
+        let mut sink2 = ExtractorSink::new(&mut sink_ops2);
+        let err2 = plugin
+            .extract_stream_v2(&host, &mut src2, &base_ctx, &mut sink2)
+            .unwrap_err();
+        assert_eq!(err2.status(), ads_plugin_sdk::ADS_ERR_RESOURCE_LIMIT);
+        assert_eq!(sink_ops2.skipped_reason, None);
     }
 }

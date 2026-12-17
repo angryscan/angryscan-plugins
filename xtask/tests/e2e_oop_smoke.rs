@@ -21,11 +21,22 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn find_pdfium_so() -> Option<PathBuf> {
+fn pdfium_platform_lib_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "pdfium.dll"
+    } else if cfg!(target_os = "macos") {
+        "libpdfium.dylib"
+    } else {
+        "libpdfium.so"
+    }
+}
+
+fn find_pdfium_lib() -> Option<PathBuf> {
+    let lib_name = pdfium_platform_lib_name();
     if let Ok(dir) = std::env::var("ADS_PDFIUM_LIB_DIR")
         && !dir.trim().is_empty()
     {
-        let p = PathBuf::from(dir.trim()).join("libpdfium.so");
+        let p = PathBuf::from(dir.trim()).join(lib_name);
         if p.is_file() {
             return Some(p);
         }
@@ -37,7 +48,7 @@ fn find_pdfium_so() -> Option<PathBuf> {
             .join("angryscan-pdfium")
             .join("chromium-8206")
             .join("lib")
-            .join("libpdfium.so");
+            .join(lib_name);
         if p.is_file() {
             return Some(p);
         }
@@ -50,7 +61,7 @@ fn find_pdfium_so() -> Option<PathBuf> {
             .join("angryscan-pdfium")
             .join("chromium-8206")
             .join("lib")
-            .join("libpdfium.so");
+            .join(lib_name);
         if p.is_file() {
             return Some(p);
         }
@@ -224,8 +235,9 @@ fn has_exact_verified_status(value: &Value) -> bool {
 #[allow(clippy::too_many_lines)]
 fn e2e_oop_pdfium_and_libarchive_scan_and_reveal() {
     let ws_root = workspace_root();
-    let Some(pdfium_so) = find_pdfium_so() else {
-        eprintln!("skipping e2e_oop_pdfium_and_libarchive_scan_and_reveal: libpdfium.so not found");
+    let lib_name = pdfium_platform_lib_name();
+    let Some(pdfium_lib) = find_pdfium_lib() else {
+        eprintln!("skipping e2e_oop_pdfium_and_libarchive_scan_and_reveal: {lib_name} not found");
         return;
     };
     let Some((cli, host, packs_dir)) = find_angryscan_binaries(&ws_root) else {
@@ -250,8 +262,8 @@ fn e2e_oop_pdfium_and_libarchive_scan_and_reveal() {
                 artifact_path: None,
                 target_triple: None,
                 extra_companions: vec![CompanionSpec {
-                    source_path: pdfium_so,
-                    install_relpath: String::from("libpdfium.so"),
+                    source_path: pdfium_lib,
+                    install_relpath: String::from(lib_name),
                 }],
             },
             ModulePackageInput {

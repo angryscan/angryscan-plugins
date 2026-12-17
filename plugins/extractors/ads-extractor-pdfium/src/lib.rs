@@ -481,7 +481,7 @@ ads_plugin_sdk::export_native_plugin!(
 mod tests {
     use std::ffi::c_char;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::ptr;
 
     use ads_plugin::manifest::{ConfigSchema, PluginLocales, PluginManifest};
@@ -494,16 +494,18 @@ mod tests {
         ExtractorSink, ExtractorSource, HostContext, LocatorSegment, NativePlugin, OffsetMap,
         ProbeInfo, ProbeMatch, ReadPlan, RecordField, RecordFieldV2, SdkError, SdkResult,
     };
+    use pdfium_render::prelude::Pdfium;
     use tempfile::TempDir;
 
     use super::{PdfiumExtractor, select_page_indices};
 
     fn pdfium_lib_dir() -> Option<String> {
-        if let Ok(dir) = std::env::var("ADS_PDFIUM_LIB_DIR")
-            && !dir.trim().is_empty()
-            && PathBuf::from(dir.trim()).join("libpdfium.so").is_file()
-        {
-            return Some(dir.trim().to_owned());
+        let has_lib = |dir: &Path| Pdfium::pdfium_platform_library_name_at_path(dir).is_file();
+        if let Ok(dir) = std::env::var("ADS_PDFIUM_LIB_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() && has_lib(Path::new(trimmed)) {
+                return Some(trimmed.to_owned());
+            }
         }
         if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
             && !xdg.trim().is_empty()
@@ -512,7 +514,7 @@ mod tests {
                 .join("angryscan-pdfium")
                 .join("chromium-8206")
                 .join("lib");
-            if dir.join("libpdfium.so").is_file() {
+            if has_lib(&dir) {
                 return dir.to_str().map(str::to_owned);
             }
         }
@@ -524,7 +526,7 @@ mod tests {
                 .join("angryscan-pdfium")
                 .join("chromium-8206")
                 .join("lib");
-            if dir.join("libpdfium.so").is_file() {
+            if has_lib(&dir) {
                 return dir.to_str().map(str::to_owned);
             }
         }
