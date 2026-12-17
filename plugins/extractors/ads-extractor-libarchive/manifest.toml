@@ -1,0 +1,30 @@
+id = "ads-extractor-libarchive"
+version = "0.1.0"
+kind = "extractor"
+abi = "native-c-abi"
+isolation = "out-of-process"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["extract.stream", "extract.container", "reveal.resolve"]
+description = "Out-of-process vendored BSD-2 libarchive extractor for RAR/RAR5, CAB, ISO9660, CPIO, and 7z."
+
+[extractor]
+format_name = "rar"
+additional_formats = ["cab", "iso", "cpio", "7z"]
+supported_formats = ["rar", "cab", "iso", "cpio", "7z"]
+extensions = ["rar", "cab", "iso", "cpio", "7z"]
+mime_types = [
+    "application/vnd.rar",
+    "application/x-rar-compressed",
+    "application/vnd.ms-cab-compressed",
+    "application/x-iso9660-image",
+    "application/x-cpio",
+    "application/x-7z-compressed",
+]
+priority = 100
+is_container = true
+supports_fast_scan = false
+supports_structured_records = false
+supports_random_access_striping = false
+requires_random_access = true
+supports_reveal_resolve = true

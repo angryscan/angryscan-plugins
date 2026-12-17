@@ -1,0 +1,22 @@
+id = "ads-extractor-pdfium"
+version = "0.1.0"
+kind = "extractor"
+abi = "native-c-abi"
+isolation = "out-of-process"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["extract.stream", "extract.fast_scan", "reveal.resolve"]
+description = "Out-of-process PDFium Tier-2 PDF text extractor (non-V8/non-XFA)."
+
+[extractor]
+format_name = "pdf"
+supported_formats = ["pdf"]
+extensions = ["pdf"]
+mime_types = ["application/pdf"]
+priority = 100
+is_container = false
+supports_fast_scan = true
+supports_structured_records = false
+supports_random_access_striping = false
+requires_random_access = true
+supports_reveal_resolve = true

@@ -17,6 +17,7 @@ authors = ["Angry Data Scanner Contributors"]
 
 [workspace.dependencies]
 ads-plugin = { version = "0.1.0", path = "../angryscan/crates/ads-plugin" }
+ads-plugin-sdk = { version = "0.1.0", path = "../angryscan/crates/ads-plugin-sdk" }
 clap = { version = "4.6", features = ["derive"] }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 getrandom = "0.4"

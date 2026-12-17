@@ -1014,6 +1014,199 @@ fn cdylib_filename_for_target(crate_stem: &str, target_triple: &str) -> String {
     }
 }
 
+/// Pinned upstream BSD-2 `libarchive` release version.
+pub const LIBARCHIVE_VERSION: &str = "3.8.1";
+
+/// Official pinned `libarchive` source tarball URL.
+pub const LIBARCHIVE_TARBALL_URL: &str =
+    "https://github.com/libarchive/libarchive/releases/download/v3.8.1/libarchive-3.8.1.tar.gz";
+
+/// Expected SHA-256 hex digest for `libarchive-3.8.1.tar.gz`.
+pub const LIBARCHIVE_TARBALL_SHA256: &str =
+    "bde832a5e3344dc723cfe9cc37f8e54bde04565bfe6f136bc1bd31ab352e9fab";
+
+/// Resolves the default user cache directory for pinned `libarchive` sources.
+pub fn default_libarchive_cache_dir() -> Result<PathBuf, String> {
+    let xdg = std::env::var("XDG_CACHE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    default_libarchive_cache_dir_from(
+        xdg.as_deref(),
+        home.as_deref(),
+        local_app_data.as_deref(),
+        cfg!(windows),
+    )
+    .ok_or_else(|| {
+        String::from(
+            "could not determine cache directory (none of XDG_CACHE_HOME, HOME, or LOCALAPPDATA is set)",
+        )
+    })
+}
+
+fn default_libarchive_cache_dir_from(
+    xdg_cache_home: Option<&str>,
+    home: Option<&str>,
+    local_app_data: Option<&str>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let version_dir = format!("libarchive-{LIBARCHIVE_VERSION}");
+    if is_windows && let Some(dir) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(dir)
+                .join("angryscan-libarchive")
+                .join(&version_dir),
+        );
+    }
+    if let Some(xdg) = xdg_cache_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(xdg)
+                .join("angryscan-libarchive")
+                .join(&version_dir),
+        );
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(h)
+                .join(".cache")
+                .join("angryscan-libarchive")
+                .join(&version_dir),
+        );
+    }
+    None
+}
+
+/// Verifies that `path` has the expected lowercase SHA-256 hex digest.
+pub fn verify_file_sha256(path: &Path, expected_sha256_hex: &str) -> Result<(), String> {
+    let (actual, _) = sha256_and_size(path)?;
+    if !actual.eq_ignore_ascii_case(expected_sha256_hex) {
+        return Err(format!(
+            "SHA-256 mismatch for '{}': expected {expected_sha256_hex}, got {actual}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Downloads (if absent), SHA-256 verifies, and extracts pinned BSD-2 `libarchive` 3.8.1 sources
+/// into `dest_dir` (or the default cache directory when `None`). Idempotent.
+pub fn fetch_libarchive(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let target_dir = match dest_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => default_libarchive_cache_dir()?,
+    };
+
+    if target_dir.join("CMakeLists.txt").is_file() && target_dir.join("libarchive").is_dir() {
+        return Ok(target_dir);
+    }
+
+    let parent_dir = target_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("invalid target directory '{}'", target_dir.display()))?;
+    fs::create_dir_all(parent_dir)
+        .map_err(|err| format!("failed to create '{}': {err}", parent_dir.display()))?;
+
+    let staging = tempfile::Builder::new()
+        .prefix(".libarchive-fetch-")
+        .tempdir_in(parent_dir)
+        .map_err(|err| {
+            format!(
+                "failed to create staging dir in '{}': {err}",
+                parent_dir.display()
+            )
+        })?;
+    let tarball_path = staging
+        .path()
+        .join(format!("libarchive-{LIBARCHIVE_VERSION}.tar.gz"));
+
+    download_url_to_file(LIBARCHIVE_TARBALL_URL, &tarball_path)?;
+    verify_file_sha256(&tarball_path, LIBARCHIVE_TARBALL_SHA256)?;
+
+    let extract_root = staging.path().join("extract");
+    fs::create_dir_all(&extract_root)
+        .map_err(|err| format!("failed to create '{}': {err}", extract_root.display()))?;
+    let tar_status = Command::new("tar")
+        .arg("-xzf")
+        .arg(&tarball_path)
+        .arg("-C")
+        .arg(&extract_root)
+        .status()
+        .map_err(|err| format!("failed to run `tar -xzf`: {err}"))?;
+    if !tar_status.success() {
+        return Err(format!("`tar -xzf` failed with status {tar_status}"));
+    }
+
+    let extracted_src = extract_root.join(format!("libarchive-{LIBARCHIVE_VERSION}"));
+    if !extracted_src.join("CMakeLists.txt").is_file() {
+        return Err(format!(
+            "extracted archive is missing expected '{}'",
+            extracted_src.join("CMakeLists.txt").display()
+        ));
+    }
+
+    if target_dir.exists() {
+        fs::remove_dir_all(&target_dir).map_err(|err| {
+            format!(
+                "failed to remove incomplete target '{}': {err}",
+                target_dir.display()
+            )
+        })?;
+    }
+    fs::rename(&extracted_src, &target_dir).map_err(|err| {
+        format!(
+            "failed to move extracted libarchive from '{}' to '{}': {err}",
+            extracted_src.display(),
+            target_dir.display()
+        )
+    })?;
+
+    Ok(target_dir)
+}
+
+fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
+    let curl_cmd = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let curl_res = Command::new(curl_cmd)
+        .arg("-fsSL")
+        .arg(url)
+        .arg("-o")
+        .arg(dest)
+        .status();
+
+    match curl_res {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) if !cfg!(windows) => {
+            return Err(format!("`curl -fsSL {url}` failed with status {status}"));
+        }
+        Err(err) if !cfg!(windows) => {
+            return Err(format!("failed to invoke `curl`: {err}"));
+        }
+        _ => {}
+    }
+
+    #[cfg(windows)]
+    {
+        let ps_script = format!(
+            "Invoke-WebRequest -Uri '{}' -OutFile '{}'",
+            url.replace('\'', "''"),
+            dest.display().to_string().replace('\'', "''")
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps_script])
+            .status()
+            .map_err(|err| format!("failed to invoke `powershell`: {err}"))?;
+        if !status.success() {
+            return Err(format!(
+                "`powershell Invoke-WebRequest` failed with status {status}"
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(format!("failed to download '{url}'"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1472,5 +1665,40 @@ requires_random_access = false
             resolve_cargo_target_dir_from(ws, Some("/abs/target")),
             PathBuf::from("/abs/target")
         );
+    }
+
+    #[test]
+    fn libarchive_cache_dir_and_sha256_verification_work() {
+        assert_eq!(
+            default_libarchive_cache_dir_from(Some("/xdg/cache"), Some("/home/u"), None, false),
+            Some(PathBuf::from(
+                "/xdg/cache/angryscan-libarchive/libarchive-3.8.1"
+            ))
+        );
+        assert_eq!(
+            default_libarchive_cache_dir_from(None, Some("/home/u"), None, false),
+            Some(PathBuf::from(
+                "/home/u/.cache/angryscan-libarchive/libarchive-3.8.1"
+            ))
+        );
+        assert_eq!(
+            default_libarchive_cache_dir_from(None, None, Some("C:\\Local"), true),
+            Some(PathBuf::from(
+                "C:\\Local/angryscan-libarchive/libarchive-3.8.1"
+            ))
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("sample.bin");
+        fs::write(&file, b"hello").expect("write");
+        let expected = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(verify_file_sha256(&file, expected).is_ok());
+        assert!(verify_file_sha256(&file, "0000").is_err());
+
+        // Idempotent fetch returns immediately when CMakeLists.txt + libarchive/ already exist
+        let cached = tmp.path().join("libarchive-3.8.1");
+        fs::create_dir_all(cached.join("libarchive")).expect("mkdir");
+        fs::write(cached.join("CMakeLists.txt"), b"# cached\n").expect("write");
+        assert_eq!(fetch_libarchive(Some(&cached)).expect("idempotent"), cached);
     }
 }

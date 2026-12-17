@@ -7,8 +7,9 @@ use ads_plugin::manifest::PluginAbi;
 use clap::{Args, Parser, Subcommand};
 use xtask::{
     BundleBuildOptions, ModulePackageInput, build_and_sign_bundle, discover_workspace_plugins,
-    generate_keypair, parse_companion_arg, parse_signing_key_hex, read_plugin_manifest,
-    read_signing_key_file, resolve_plugin_dir, self_verify_bundle, write_keypair_to_dir,
+    fetch_libarchive, generate_keypair, parse_companion_arg, parse_signing_key_hex,
+    read_plugin_manifest, read_signing_key_file, resolve_plugin_dir, self_verify_bundle,
+    write_keypair_to_dir,
 };
 
 #[derive(Debug, Parser)]
@@ -31,6 +32,12 @@ enum Commands {
     },
     /// Build plugin(s), package companions, and Ed25519-sign an `.adsbundle` archive.
     Bundle(BundleArgs),
+    /// Download, SHA-256 verify, and extract pinned BSD-2 `libarchive` 3.8.1 sources into the local cache.
+    FetchLibarchive {
+        /// Optional destination directory (defaults to `$XDG_CACHE_HOME/angryscan-libarchive/libarchive-3.8.1`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -109,6 +116,11 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Bundle(args) => run_bundle(workspace_root, args),
+        Commands::FetchLibarchive { out_dir } => {
+            let path = fetch_libarchive(out_dir.as_deref())?;
+            println!("libarchive_src_dir={}", path.display());
+            Ok(())
+        }
     }
 }
 

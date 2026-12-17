@@ -11,6 +11,9 @@ env:
   PDFIUM_TAG: "chromium/8206"
   PDFIUM_LINUX_X64_URL: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-linux-x64.tgz"
   PDFIUM_LINUX_X64_SHA256: "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89"
+  LIBARCHIVE_VERSION: "3.8.1"
+  LIBARCHIVE_TARBALL_URL: "https://github.com/libarchive/libarchive/releases/download/v3.8.1/libarchive-3.8.1.tar.gz"
+  LIBARCHIVE_TARBALL_SHA256: "bde832a5e3344dc723cfe9cc37f8e54bde04565bfe6f136bc1bd31ab352e9fab"
 
 jobs:
   license-and-rust:
@@ -55,6 +58,28 @@ jobs:
           echo "$PDFIUM_LINUX_X64_SHA256  $PDFIUM_DIR/pdfium-linux-x64.tgz" | sha256sum -c -
           tar -xzf "$PDFIUM_DIR/pdfium-linux-x64.tgz" -C "$PDFIUM_DIR"
           echo "ADS_PDFIUM_LIB_DIR=$PDFIUM_DIR/lib" >> "$GITHUB_ENV"
+
+      - name: Cache pinned BSD-2 libarchive source
+        id: cache-libarchive
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/angryscan-libarchive/libarchive-3.8.1
+          key: libarchive-${{ env.LIBARCHIVE_VERSION }}-${{ env.LIBARCHIVE_TARBALL_SHA256 }}
+
+      - name: Download pinned BSD-2 libarchive (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          LIBARCHIVE_CACHE_ROOT="$HOME/.cache/angryscan-libarchive"
+          LIBARCHIVE_SRC="$LIBARCHIVE_CACHE_ROOT/libarchive-$LIBARCHIVE_VERSION"
+          if [[ ! -f "$LIBARCHIVE_SRC/CMakeLists.txt" ]]; then
+            mkdir -p "$LIBARCHIVE_CACHE_ROOT"
+            TARBALL="$RUNNER_TEMP/libarchive-$LIBARCHIVE_VERSION.tar.gz"
+            curl -fsSL "$LIBARCHIVE_TARBALL_URL" -o "$TARBALL"
+            echo "$LIBARCHIVE_TARBALL_SHA256  $TARBALL" | sha256sum -c -
+            tar -xzf "$TARBALL" -C "$LIBARCHIVE_CACHE_ROOT"
+          fi
+          echo "ADS_LIBARCHIVE_SRC_DIR=$LIBARCHIVE_SRC" >> "$GITHUB_ENV"
 
       - name: Check licenses and bans
         uses: EmbarkStudios/cargo-deny-action@v2
