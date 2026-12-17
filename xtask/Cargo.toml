@@ -26,5 +26,14 @@ tempfile = { workspace = true }
 time = { workspace = true }
 toml = { workspace = true }
 
+[dev-dependencies]
+arrow-array = { version = "55", default-features = false }
+arrow-schema = { version = "55", default-features = false }
+bytes = "1"
+cfb = "0.10"
+parquet = { version = "55", default-features = false, features = ["arrow", "snap", "zstd"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+zip = { version = "7", default-features = false, features = ["deflate"] }
+
 [lints]
 workspace = true

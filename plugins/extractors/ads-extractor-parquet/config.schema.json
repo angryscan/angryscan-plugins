@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "max_rows_per_row_group": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000000,
+      "default": 10000000,
+      "title": "Maximum rows per row group",
+      "description": "Upper bound on rows scanned per Parquet row group in full-scan mode.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-rows-per-row-group"
+    },
+    "max_cell_bytes": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 16777216,
+      "default": 1048576,
+      "title": "Maximum cell size (bytes)",
+      "description": "Upper bound on UTF-8 text bytes extracted from a single Parquet cell.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-cell-bytes"
+    }
+  }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "ads-extractor-parquet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Apache Parquet structured record extractor plugin (native-c-abi v1.2)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ads-plugin = { workspace = true }
+ads-plugin-sdk = { workspace = true }
+arrow-array = { version = "55", default-features = false }
+arrow-cast = { version = "55", default-features = false }
+arrow-schema = { version = "55", default-features = false }
+bytes = "1"
+parquet = { version = "55", default-features = false, features = ["arrow", "snap", "zstd", "flate2", "lz4", "brotli"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

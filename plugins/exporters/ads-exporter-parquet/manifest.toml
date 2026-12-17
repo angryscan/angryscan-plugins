@@ -1,0 +1,9 @@
+id = "ads-exporter-parquet"
+version = "0.1.0"
+kind = "exporter"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["export.post_scan"]
+description = "Apache Parquet Stage B post-scan exporter for objects, findings, and distinct values."

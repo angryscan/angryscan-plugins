@@ -1,0 +1,23 @@
+id = "ads-extractor-sqlite"
+version = "0.1.0"
+kind = "extractor"
+abi = "native-c-abi"
+isolation = "out-of-process"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["extract.stream", "extract.fast_scan", "extract.structured_records", "reveal.resolve"]
+description = "Out-of-process hardened read-only SQLite database extractor via custom sqlite3_vfs."
+
+[extractor]
+format_name = "sqlite"
+additional_formats = ["sqlite3", "db"]
+supported_formats = ["sqlite", "sqlite3", "db"]
+extensions = ["sqlite", "sqlite3", "db"]
+mime_types = ["application/vnd.sqlite3", "application/x-sqlite3"]
+priority = 100
+is_container = false
+supports_fast_scan = true
+supports_structured_records = true
+supports_random_access_striping = false
+requires_random_access = true
+supports_reveal_resolve = true
