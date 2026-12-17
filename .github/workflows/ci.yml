@@ -8,28 +8,159 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  PDFIUM_TAG: "chromium/8206"
+  PDFIUM_LINUX_X64_URL: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-linux-x64.tgz"
+  PDFIUM_LINUX_X64_SHA256: "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89"
+  LIBARCHIVE_VERSION: "3.8.1"
+  LIBARCHIVE_TARBALL_URL: "https://github.com/libarchive/libarchive/releases/download/v3.8.1/libarchive-3.8.1.tar.gz"
+  LIBARCHIVE_TARBALL_SHA256: "bde832a5e3344dc723cfe9cc37f8e54bde04565bfe6f136bc1bd31ab352e9fab"
 
 jobs:
   license-and-rust:
-    name: License Gate, Clippy & Tests
+    name: License Gate, Clippy, Tests & Dynamic Link Audit
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: angryscan-plugins
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout angryscan-plugins
+        uses: actions/checkout@v7
+        with:
+          path: angryscan-plugins
+
+      - name: Checkout sibling angryscan core
+        uses: actions/checkout@v7
+        with:
+          repository: angryscan/angryscan
+          path: angryscan
+
+      - name: Setup Rust toolchain (stable + wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-tools
+        uses: taiki-e/install-action@wasm-tools
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: angryscan-plugins
+
+      - name: Download pinned non-V8/non-XFA libpdfium (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PDFIUM_DIR="$RUNNER_TEMP/pdfium"
+          mkdir -p "$PDFIUM_DIR"
+          curl -fsSL "$PDFIUM_LINUX_X64_URL" -o "$PDFIUM_DIR/pdfium-linux-x64.tgz"
+          echo "$PDFIUM_LINUX_X64_SHA256  $PDFIUM_DIR/pdfium-linux-x64.tgz" | sha256sum -c -
+          tar -xzf "$PDFIUM_DIR/pdfium-linux-x64.tgz" -C "$PDFIUM_DIR"
+          echo "ADS_PDFIUM_LIB_DIR=$PDFIUM_DIR/lib" >> "$GITHUB_ENV"
+
+      - name: Cache pinned BSD-2 libarchive source
+        id: cache-libarchive
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/angryscan-libarchive/libarchive-${{ env.LIBARCHIVE_VERSION }}
+          key: libarchive-${{ env.LIBARCHIVE_VERSION }}-${{ env.LIBARCHIVE_TARBALL_SHA256 }}
+
+      - name: Download pinned BSD-2 libarchive (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          LIBARCHIVE_CACHE_ROOT="$HOME/.cache/angryscan-libarchive"
+          LIBARCHIVE_SRC="$LIBARCHIVE_CACHE_ROOT/libarchive-$LIBARCHIVE_VERSION"
+          if [[ ! -f "$LIBARCHIVE_SRC/CMakeLists.txt" ]]; then
+            mkdir -p "$LIBARCHIVE_CACHE_ROOT"
+            TARBALL="$RUNNER_TEMP/libarchive-$LIBARCHIVE_VERSION.tar.gz"
+            curl -fsSL "$LIBARCHIVE_TARBALL_URL" -o "$TARBALL"
+            echo "$LIBARCHIVE_TARBALL_SHA256  $TARBALL" | sha256sum -c -
+            tar -xzf "$TARBALL" -C "$LIBARCHIVE_CACHE_ROOT"
+          fi
+          echo "ADS_LIBARCHIVE_SRC_DIR=$LIBARCHIVE_SRC" >> "$GITHUB_ENV"
+
       - name: Check licenses and bans
-        if: hashFiles('Cargo.toml') != ''
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans
+          manifest-path: angryscan-plugins/Cargo.toml
+          arguments: --all-features --config angryscan-plugins/deny.toml
+
       - name: Format, clippy & tests
+        shell: bash
         run: |
-          if [ -f Cargo.toml ]; then
-            cargo fmt --all -- --check
-            cargo clippy --workspace --all-targets -- -D warnings
-            cargo test --workspace
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build native cdylib libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --workspace --lib
+
+      - name: Audit dynamic dependencies (ldd / otool)
+        shell: bash
+        run: |
+          set -euo pipefail
+          FORBIDDEN_PATTERN='liblzo2|libnettle|nettle|libacl|libunrar'
+          if [[ "${RUNNER_OS:-Linux}" == "macOS" ]]; then
+            LIB_EXT="dylib"
           else
-            echo "No Cargo workspace yet; skipping."
+            LIB_EXT="so"
           fi
+          AUDITED=0
+          while IFS= read -r -d '' manifest; do
+            if ! grep -Eq '^[[:space:]]*abi[[:space:]]*=[[:space:]]*"native-c-abi"' "$manifest"; then
+              continue
+            fi
+            PLUGIN_DIR="$(dirname "$manifest")"
+            CARGO_TOML="$PLUGIN_DIR/Cargo.toml"
+            if [[ ! -f "$CARGO_TOML" ]]; then
+              echo "::error::Missing Cargo.toml next to native-c-abi manifest $manifest"
+              exit 1
+            fi
+            PKG_NAME="$(awk '
+              /^\[package\][[:space:]]*$/ { in_pkg = 1; next }
+              /^\[/ { in_pkg = 0 }
+              in_pkg && /^[[:space:]]*name[[:space:]]*=/ {
+                sub(/^[^"]*"/, "")
+                sub(/".*$/, "")
+                print
+                exit
+              }
+            ' "$CARGO_TOML")"
+            if [[ -z "$PKG_NAME" ]]; then
+              echo "::error::Could not extract [package].name from $CARGO_TOML"
+              exit 1
+            fi
+            CRATE_STEM="${PKG_NAME//-/_}"
+            EXPECTED_LIB="lib${CRATE_STEM}.${LIB_EXT}"
+            MATCHED_FOR_PLUGIN=0
+            for PROFILE_DIR in target/debug target/release; do
+              LIB_PATH="$PROFILE_DIR/$EXPECTED_LIB"
+              if [[ -f "$LIB_PATH" ]]; then
+                MATCHED_FOR_PLUGIN=$((MATCHED_FOR_PLUGIN + 1))
+                AUDITED=$((AUDITED + 1))
+                echo "Auditing $LIB_PATH (for $PKG_NAME)"
+                if [[ "${RUNNER_OS:-Linux}" == "macOS" ]]; then
+                  DEPS="$(otool -L "$LIB_PATH")"
+                else
+                  DEPS="$(ldd "$LIB_PATH")"
+                fi
+                echo "$DEPS"
+                if echo "$DEPS" | grep -Eiq "$FORBIDDEN_PATTERN"; then
+                  echo "::error::Forbidden GPL/LGPL/non-OSI dynamic dependency detected in $LIB_PATH"
+                  exit 1
+                fi
+              fi
+            done
+            if [[ "$MATCHED_FOR_PLUGIN" -eq 0 ]]; then
+              echo "::error::Expected native-c-abi artifact $EXPECTED_LIB for $PKG_NAME ($manifest) not found under target/debug or target/release"
+              exit 1
+            fi
+          done < <(find plugins -type f -name 'manifest.toml' -print0 2>/dev/null || true)
+          echo "Dynamic link audit passed ($AUDITED native plugin libraries checked)."

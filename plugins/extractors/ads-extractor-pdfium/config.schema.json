@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "max_pages": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000,
+      "default": 10000,
+      "title": "Maximum pages to extract",
+      "description": "Upper bound on the number of PDF pages extracted per document.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-pages"
+    },
+    "max_pdf_bytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 536870912,
+      "default": 134217728,
+      "title": "Maximum PDF size (bytes)",
+      "description": "Upper bound on PDF document bytes loaded into PDFium.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-pdf-bytes"
+    },
+    "password_skip": {
+      "type": "boolean",
+      "default": true,
+      "title": "Skip password-protected PDFs",
+      "description": "When enabled, password-protected PDFs return Skipped(Encrypted) instead of an error.",
+      "x-ads-widget": "toggle",
+      "x-ads-i18n-key": "password-skip"
+    }
+  }
+}

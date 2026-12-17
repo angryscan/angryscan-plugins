@@ -1,0 +1,39 @@
+[package]
+name = "xtask"
+description = "Build, Ed25519-sign, and verify .adsbundle plugin archives for Angry Data Scanner."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+ads-plugin = { workspace = true }
+clap = { workspace = true }
+ed25519-dalek = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+time = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+arrow-array = { version = "55", default-features = false }
+arrow-schema = { version = "55", default-features = false }
+bytes = "1"
+cfb = "0.10"
+parquet = { version = "55", default-features = false, features = ["arrow", "snap", "zstd"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+zip = { version = "7", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

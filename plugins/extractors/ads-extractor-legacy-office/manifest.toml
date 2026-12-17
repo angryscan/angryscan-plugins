@@ -1,0 +1,29 @@
+id = "ads-extractor-legacy-office"
+version = "0.1.0"
+kind = "extractor"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["extract.stream", "extract.container", "extract.structured_records", "reveal.resolve"]
+description = "Pure-Rust OLE2 / CFBF extractor for legacy Office documents (.doc, .xls, .ppt, .msg)."
+
+[extractor]
+format_name = "legacy_office"
+additional_formats = ["doc", "xls", "ppt", "msg", "ole2"]
+supported_formats = ["legacy_office", "doc", "xls", "ppt", "msg", "ole2"]
+extensions = ["doc", "xls", "ppt", "msg", "ole2"]
+mime_types = [
+    "application/msword",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.ms-outlook",
+    "application/x-ole-storage",
+]
+priority = 100
+is_container = true
+supports_fast_scan = false
+supports_structured_records = true
+supports_random_access_striping = false
+requires_random_access = true
+supports_reveal_resolve = true

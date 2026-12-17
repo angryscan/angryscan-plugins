@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "compression": {
+      "type": "string",
+      "enum": ["zstd", "snappy", "gzip", "uncompressed"],
+      "default": "zstd",
+      "title": "Parquet compression codec",
+      "description": "Compression codec used when writing Parquet row groups.",
+      "x-ads-widget": "select",
+      "x-ads-i18n-key": "compression"
+    },
+    "row_group_size": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 1000000,
+      "default": 65536,
+      "title": "Row group size",
+      "description": "Maximum number of rows buffered per Parquet row group.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "row-group-size"
+    }
+  }
+}

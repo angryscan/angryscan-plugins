@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "read_chunk_bytes": {
+      "type": "integer",
+      "minimum": 4096,
+      "maximum": 1048576,
+      "default": 65536,
+      "title": "Streaming read buffer (bytes)",
+      "description": "Buffer size in bytes used when streaming archive entries into child streams.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "read-chunk-bytes"
+    },
+    "skip_unsafe_paths": {
+      "type": "boolean",
+      "default": true,
+      "title": "Skip unsafe archive paths",
+      "description": "When enabled, entries with path traversal or absolute paths are skipped safely instead of failing the whole archive.",
+      "x-ads-widget": "toggle",
+      "x-ads-i18n-key": "skip-unsafe-paths"
+    }
+  }
+}
