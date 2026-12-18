@@ -15,7 +15,7 @@ allowed_licenses = [
     "CC0-1.0",
     "AFL-3.0",
 ]
-download_url = ""
+download_url = "https://github.com/angryscan/angryscan-plugins/releases/download/model-rubert-tiny2-ner-int8-v1"
 
 [[datasets]]
 id = "tab-train"
