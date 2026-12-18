@@ -1,0 +1,31 @@
+[package]
+name = "ads-analyzer-onnx-ner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "CPU-only INT8 ONNX NER analyzer plugin (native-c-abi v1.2)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ads-plugin = { workspace = true }
+ads-plugin-sdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

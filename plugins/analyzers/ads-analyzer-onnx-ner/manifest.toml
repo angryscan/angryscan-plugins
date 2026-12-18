@@ -1,0 +1,23 @@
+id = "ads-analyzer-onnx-ner"
+version = "0.1.0"
+kind = "analyzer"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["analyze.batch"]
+description = "CPU-only INT8 ONNX NER analyzer plugin for RU/EN person, organization, and address spans."
+
+[analyzer]
+target_detectors = [
+    "ru.full_name",
+    "ru.legal_entity_name",
+    "ru.address",
+    "us.full_name",
+    "us.address",
+]
+max_batch_chunks = 16
+max_chunk_bytes = 65536
+supports_field_names = true
+estimated_rss_mib = 320
+ort_abi_version = "1.20"
