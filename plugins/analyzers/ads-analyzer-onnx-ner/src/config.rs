@@ -139,9 +139,7 @@ impl OnnxNerConfig {
                 "invalid onnx-ner config: max_concurrent_inferences must be in 1..=2",
             ));
         }
-        if !config.temperature.is_finite()
-            || config.temperature <= 0.0
-            || config.temperature > 10.0
+        if !config.temperature.is_finite() || config.temperature <= 0.0 || config.temperature > 10.0
         {
             return Err(SdkError::invalid_argument(
                 "invalid onnx-ner config: temperature must be finite and in (0, 10]",

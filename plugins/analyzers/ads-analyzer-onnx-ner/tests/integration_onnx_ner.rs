@@ -44,19 +44,24 @@ fn cache_root() -> Option<PathBuf> {
 }
 
 fn resolve_cached_artifacts() -> Option<(PathBuf, PathBuf)> {
-    let ort_lib = env::var_os("ADS_TEST_ORT_LIB").map(PathBuf::from).or_else(|| {
-        cache_root().map(|c| {
-            c.join("angryscan-onnxruntime")
-                .join("1.20.1")
-                .join(target_triple_dir())
-                .join(ORT_DYLIB_FILENAME)
-        })
-    })?;
+    let ort_lib = env::var_os("ADS_TEST_ORT_LIB")
+        .map(PathBuf::from)
+        .or_else(|| {
+            cache_root().map(|c| {
+                c.join("angryscan-onnxruntime")
+                    .join("1.20.1")
+                    .join(target_triple_dir())
+                    .join(ORT_DYLIB_FILENAME)
+            })
+        })?;
 
     let model_dir = env::var_os("ADS_TEST_NER_MODEL_DIR")
         .map(PathBuf::from)
         .or_else(|| {
-            cache_root().map(|c| c.join("angryscan-ner-model").join("rubert-tiny2-ner-int8-v1"))
+            cache_root().map(|c| {
+                c.join("angryscan-ner-model")
+                    .join("rubert-tiny2-ner-int8-v1")
+            })
         })?;
 
     if ort_lib.is_file()
@@ -140,10 +145,7 @@ fn real_inference_utf8_yo_modes_and_prefilter() {
                 && yo_text[f.start as usize..f.end as usize].contains("Ёлкин")
         })
         .unwrap_or_else(|| panic!("expected ru.full_name with Ёлкин in {yo_findings:?}"));
-    assert!(
-        !yo_per.is_boost_only(),
-        "PER must be standalone by default"
-    );
+    assert!(!yo_per.is_boost_only(), "PER must be standalone by default");
 
     // 2. Default modes on Russian sentence: PER standalone, ORG/LOC boost-only.
     let ru_text = "Иван Петров прилетел в г. Москва в ООО Яндекс";
@@ -212,11 +214,9 @@ fn real_inference_utf8_yo_modes_and_prefilter() {
     assert!(!en_per.is_boost_only());
 
     // 4. org_mode = "standalone" clears BOOST_ONLY on ORG.
-    let org_standalone = OnnxNerAnalyzer::init_with_module_dir(
-        staged.path(),
-        br#"{"org_mode": "standalone"}"#,
-    )
-    .expect("re-init with org_mode=standalone");
+    let org_standalone =
+        OnnxNerAnalyzer::init_with_module_dir(staged.path(), br#"{"org_mode": "standalone"}"#)
+            .expect("re-init with org_mode=standalone");
     let org_standalone_findings = org_standalone
         .analyze_batch(&[ChunkInput {
             chunk_id: 4,
@@ -275,9 +275,8 @@ fn assert_proc_self_maps_strict_module_dir(module_dir: &Path) {
 #[test]
 #[ignore = "invoked in isolated subprocess by linux_proc_self_maps_loads_ort_strictly_from_module_dir"]
 fn maps_worker_entrypoint() {
-    let module_dir = PathBuf::from(
-        env::var("ADS_MAPS_WORKER_MODULE_DIR").expect("ADS_MAPS_WORKER_MODULE_DIR"),
-    );
+    let module_dir =
+        PathBuf::from(env::var("ADS_MAPS_WORKER_MODULE_DIR").expect("ADS_MAPS_WORKER_MODULE_DIR"));
     let _plugin =
         OnnxNerAnalyzer::init_with_module_dir(&module_dir, b"{}").expect("init onnx-ner plugin");
     assert_proc_self_maps_strict_module_dir(&module_dir);
@@ -294,7 +293,12 @@ fn linux_proc_self_maps_loads_ort_strictly_from_module_dir() {
     let exe = env::current_exe().expect("current test executable");
 
     let output = Command::new(exe)
-        .args(["--exact", "maps_worker_entrypoint", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            "maps_worker_entrypoint",
+            "--ignored",
+            "--nocapture",
+        ])
         .env("ADS_MAPS_WORKER_MODULE_DIR", staged.path())
         .output()
         .expect("spawn isolated /proc/self/maps worker subprocess");
@@ -332,16 +336,15 @@ fn rss_worker_entrypoint() {
         .expect("ADS_RSS_WORKER_CONCURRENCY")
         .parse()
         .expect("parse concurrency");
-    let module_dir = PathBuf::from(
-        env::var("ADS_RSS_WORKER_MODULE_DIR").expect("ADS_RSS_WORKER_MODULE_DIR"),
-    );
+    let module_dir =
+        PathBuf::from(env::var("ADS_RSS_WORKER_MODULE_DIR").expect("ADS_RSS_WORKER_MODULE_DIR"));
 
     let cfg = format!(r#"{{"max_concurrent_inferences": {concurrency}}}"#);
     let plugin = OnnxNerAnalyzer::init_with_module_dir(&module_dir, cfg.as_bytes())
         .expect("init worker plugin");
 
-    let long_ru = "Иван Петров работает в ООО Яндекс в городе Москва вместе с Семёном Ёлкиным. "
-        .repeat(35);
+    let long_ru =
+        "Иван Петров работает в ООО Яндекс в городе Москва вместе с Семёном Ёлкиным. ".repeat(35);
     let samples = [
         "Йошкар-Ола, Семён Ёлкин, ООО Газпром",
         "Иван Петров прилетел в г. Москва в ООО Яндекс",
@@ -396,7 +399,12 @@ fn run_isolated_rss_budget_check(concurrency: u8, max_mib: f64) {
     let exe = env::current_exe().expect("current test executable");
 
     let output = Command::new(exe)
-        .args(["--exact", "rss_worker_entrypoint", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            "rss_worker_entrypoint",
+            "--ignored",
+            "--nocapture",
+        ])
         .env("ADS_RSS_WORKER_CONCURRENCY", concurrency.to_string())
         .env("ADS_RSS_WORKER_MODULE_DIR", staged.path())
         .output()

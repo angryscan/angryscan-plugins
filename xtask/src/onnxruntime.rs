@@ -90,7 +90,9 @@ pub const ONNXRUNTIME_TARGETS: [OnnxRuntimeTargetSpec; 4] = [
 ];
 
 /// Looks up the pinned ONNX Runtime specification for `target_triple`.
-pub fn onnxruntime_target_spec(target_triple: &str) -> Result<&'static OnnxRuntimeTargetSpec, String> {
+pub fn onnxruntime_target_spec(
+    target_triple: &str,
+) -> Result<&'static OnnxRuntimeTargetSpec, String> {
     ONNXRUNTIME_TARGETS
         .iter()
         .find(|spec| spec.target_triple == target_triple)
@@ -334,10 +336,7 @@ fn verify_file_size_and_sha256(
     Ok(())
 }
 
-fn verify_archive_size_and_sha256(
-    path: &Path,
-    spec: &OnnxRuntimeTargetSpec,
-) -> Result<(), String> {
+fn verify_archive_size_and_sha256(path: &Path, spec: &OnnxRuntimeTargetSpec) -> Result<(), String> {
     verify_file_size_and_sha256(path, spec.size_bytes, spec.sha256)
 }
 
@@ -369,7 +368,8 @@ pub fn fetch_onnxruntime(
     };
 
     let canonical_path = dest_dir.join(spec.canonical_lib_filename);
-    if canonical_path.is_file() && verify_extracted_lib_size_and_sha256(&canonical_path, spec).is_ok()
+    if canonical_path.is_file()
+        && verify_extracted_lib_size_and_sha256(&canonical_path, spec).is_ok()
     {
         return Ok(canonical_path);
     }
@@ -489,10 +489,9 @@ mod tests {
             assert!(spec.size_bytes > 0);
             assert_eq!(spec.extracted_lib_sha256.len(), 64);
             assert!(spec.extracted_lib_size_bytes > 0);
-            assert!(
-                spec.url
-                    .starts_with("https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/")
-            );
+            assert!(spec.url.starts_with(
+                "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/"
+            ));
         }
         assert!(onnxruntime_target_spec("riscv64gc-unknown-linux-gnu").is_err());
     }

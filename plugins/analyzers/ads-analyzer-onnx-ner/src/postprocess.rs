@@ -590,7 +590,10 @@ mod tests {
         let pi = 0.15_f64;
         let expected = (p / (1.0 - p)).ln() - (pi / (1.0 - pi)).ln();
         let (llr, bp) = compute_span_llr(&[p], pi);
-        assert!((llr - expected).abs() < 1e-9, "got {llr}, expected {expected}");
+        assert!(
+            (llr - expected).abs() < 1e-9,
+            "got {llr}, expected {expected}"
+        );
         assert_eq!(bp, 8500);
 
         let (llr_high, bp_high) = compute_span_llr(&[1.0], 0.01);
@@ -720,8 +723,8 @@ mod tests {
             external_llr: 4.0,
             confidence_bp: 9200,
         };
-        let per_f = route_span_to_finding(1, ru_text, &per_span, &default_cfg)
-            .expect("PER must emit");
+        let per_f =
+            route_span_to_finding(1, ru_text, &per_span, &default_cfg).expect("PER must emit");
         assert_eq!(per_f.detector_key, "ru.full_name");
         assert!(!per_f.is_boost_only());
 
@@ -733,8 +736,8 @@ mod tests {
             external_llr: 3.0,
             confidence_bp: 8800,
         };
-        let org_f = route_span_to_finding(1, ru_text, &org_span, &default_cfg)
-            .expect("ORG must emit");
+        let org_f =
+            route_span_to_finding(1, ru_text, &org_span, &default_cfg).expect("ORG must emit");
         assert_eq!(org_f.detector_key, "ru.legal_entity_name");
         assert!(org_f.is_boost_only());
 
@@ -752,8 +755,8 @@ mod tests {
             external_llr: 2.5,
             confidence_bp: 8400,
         };
-        let loc_f = route_span_to_finding(1, ru_text, &loc_span, &default_cfg)
-            .expect("LOC must emit");
+        let loc_f =
+            route_span_to_finding(1, ru_text, &loc_span, &default_cfg).expect("LOC must emit");
         assert_eq!(loc_f.detector_key, "ru.address");
         assert!(loc_f.is_boost_only());
 

@@ -176,9 +176,7 @@ fn load_or_reuse_ort_env(ort_lib_path: &Path) -> SdkResult<Environment> {
 }
 
 fn build_low_ram_cpu_session(env: &Environment, model_path: &Path) -> SdkResult<Session> {
-    let cpu_ep = ort::ep::CPU::default()
-        .with_arena_allocator(false)
-        .build();
+    let cpu_ep = ort::ep::CPU::default().with_arena_allocator(false).build();
 
     Session::builder(env)
         .map_err(|err| SdkError::io(format!("failed to create ORT SessionBuilder: {err}")))?
@@ -293,9 +291,8 @@ impl OnnxNerRuntime {
                 artifacts.config_path.display()
             ))
         })?;
-        let label_map = LabelMap::from_id2label(&model_cfg.id2label).map_err(|err| {
-            SdkError::io(format!("invalid id2label in config.json: {err}"))
-        })?;
+        let label_map = LabelMap::from_id2label(&model_cfg.id2label)
+            .map_err(|err| SdkError::io(format!("invalid id2label in config.json: {err}")))?;
 
         let mut tokenizer = Tokenizer::from_file(&artifacts.tokenizer_path).map_err(|err| {
             SdkError::io(format!(

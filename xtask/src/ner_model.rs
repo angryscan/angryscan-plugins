@@ -119,11 +119,7 @@ pub struct FetchNerModelReport {
 }
 
 fn validate_safe_single_filename(label: &str, name: &str) -> Result<(), String> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', '\0', ':'])
-    {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0', ':']) {
         return Err(format!("unsafe {label} '{name}'"));
     }
     Ok(())
@@ -204,7 +200,11 @@ pub fn parse_and_validate_provenance(toml_str: &str) -> Result<ModelProvenance, 
         if ds.id.trim().is_empty() {
             return Err(String::from("dataset id must not be empty"));
         }
-        check_license_allowed(&format!("dataset '{}'", ds.id), &ds.license, &declared_allowlist)?;
+        check_license_allowed(
+            &format!("dataset '{}'", ds.id),
+            &ds.license,
+            &declared_allowlist,
+        )?;
         if !ds.holdout_overlap_checked {
             return Err(format!(
                 "dataset '{}' has holdout_overlap_checked = false",
@@ -573,10 +573,7 @@ fn check_benchmarks_holdout(
     explicit_benchmarks_dir: Option<&Path>,
     workspace_root: &Path,
 ) -> Result<usize, String> {
-    let eval_specs = [
-        ("nerel_eval.jsonl", "nerel"),
-        ("tab_eval.jsonl", "tab"),
-    ];
+    let eval_specs = [("nerel_eval.jsonl", "nerel"), ("tab_eval.jsonl", "tab")];
 
     if let Some(benchmarks_dir) = explicit_benchmarks_dir {
         let norm_dir = benchmarks_dir.join(".cache").join("tier_a_norm");
@@ -596,10 +593,11 @@ fn check_benchmarks_holdout(
         return Ok(total_checked);
     }
 
-    let Some(auto_norm_dir) = workspace_root
-        .parent()
-        .map(|p| p.join("angryscan-benchmarks").join(".cache").join("tier_a_norm"))
-    else {
+    let Some(auto_norm_dir) = workspace_root.parent().map(|p| {
+        p.join("angryscan-benchmarks")
+            .join(".cache")
+            .join("tier_a_norm")
+    }) else {
         return Ok(0);
     };
     if !auto_norm_dir.is_dir() {
