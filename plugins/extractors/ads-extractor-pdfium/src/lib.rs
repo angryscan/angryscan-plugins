@@ -710,12 +710,8 @@ fn inspect_indexed_objects<'a>(
         match get(i) {
             Ok(PdfPageObject::Image(_)) => return Ok(ImageProbe::Found),
             Ok(PdfPageObject::XObjectForm(form)) => {
-                match inspect_indexed_objects(
-                    form.len(),
-                    &|idx| form.get(idx),
-                    depth + 1,
-                    budget,
-                )? {
+                match inspect_indexed_objects(form.len(), &|idx| form.get(idx), depth + 1, budget)?
+                {
                     ImageProbe::Found => return Ok(ImageProbe::Found),
                     ImageProbe::LimitExceeded => saw_limit = true,
                     ImageProbe::NotFound => {}
@@ -784,9 +780,8 @@ mod tests {
 
     use ads_plugin::manifest::{ConfigSchema, PluginLocales, PluginManifest};
     use ads_plugin::native_abi::{
-        ADS_ABI_V1, ADS_ESCALATE_REASON_CORRUPT_STRUCTURE,
-        ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY, ADS_HOST_API_V1_2_STRUCT_SIZE,
-        ADS_SKIP_REASON_ENCRYPTED, AdsHostApiV1,
+        ADS_ABI_V1, ADS_ESCALATE_REASON_CORRUPT_STRUCTURE, ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY,
+        ADS_HOST_API_V1_2_STRUCT_SIZE, ADS_SKIP_REASON_ENCRYPTED, AdsHostApiV1,
     };
     use ads_plugin_sdk::traits::{ExtractorSinkOps, ExtractorSourceOps};
     use ads_plugin_sdk::{
@@ -1099,9 +1094,7 @@ mod tests {
                     .extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
             }
             let enc_entry = encrypt_obj_id
-                .map(|id| {
-                    format!(" /Encrypt {id} 0 R /ID [<0123456789ABCDEF> <0123456789ABCDEF>]")
-                })
+                .map(|id| format!(" /Encrypt {id} 0 R /ID [<0123456789ABCDEF> <0123456789ABCDEF>]"))
                 .unwrap_or_default();
             self.pdf.extend_from_slice(
                 format!(
@@ -1126,7 +1119,8 @@ mod tests {
             format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
                 .as_bytes(),
         );
-        builder.push_obj(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+        builder
+            .push_obj(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
 
         for i in 0..page_count {
             let page_obj_id = 4 + i;
@@ -1160,7 +1154,8 @@ mod tests {
         // 1: Catalog, 2: Pages, 3: Font, 4: Image XObject (1x1 grayscale)
         builder.push_obj(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
         builder.push_obj(b"2 0 obj\n<< /Type /Pages /Kids [5 0 R] /Count 1 >>\nendobj\n");
-        builder.push_obj(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+        builder
+            .push_obj(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
         let image_id = builder.push_stream_obj(
             "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
             b"\xFF",
@@ -1209,7 +1204,10 @@ mod tests {
         builder.finish(None)
     }
 
-    fn build_multipage_scanned_pdf(page_has_image: &[bool], extra_text_pages: &[(usize, &str)]) -> Vec<u8> {
+    fn build_multipage_scanned_pdf(
+        page_has_image: &[bool],
+        extra_text_pages: &[(usize, &str)],
+    ) -> Vec<u8> {
         let mut builder = TestPdfBuilder::new();
         let page_count = page_has_image.len();
         builder.push_obj(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
@@ -1221,7 +1219,8 @@ mod tests {
             format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
                 .as_bytes(),
         );
-        builder.push_obj(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+        builder
+            .push_obj(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
         let image_id = builder.push_stream_obj(
             "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
             b"\xFF",
@@ -1457,13 +1456,9 @@ mod tests {
 
         // Encrypted PDF -> Skipped(Encrypted) before any chunk emission
         let enc_pdf = build_pdf_with_pages(&["BT /F1 12 Tf (Secret) Tj ET"], true);
-        let (outcome, sink_ops) = run_extract(
-            &plugin,
-            enc_pdf,
-            ReadPlan::Full,
-            AntiBombLimits::default(),
-        )
-        .expect("encrypted pdf should skip cleanly");
+        let (outcome, sink_ops) =
+            run_extract(&plugin, enc_pdf, ReadPlan::Full, AntiBombLimits::default())
+                .expect("encrypted pdf should skip cleanly");
         assert_eq!(
             outcome,
             ExtractOutcome::Skipped {
@@ -1532,7 +1527,11 @@ mod tests {
         let mut rev_ops = MemSource::new(pdf_bytes);
         let mut rev_src = ExtractorSource::new(&mut rev_ops);
         let resolved = plugin
-            .resolve_locator_text(&host, &mut rev_src, &[LocatorSegment::DocumentPage { page: 1 }])
+            .resolve_locator_text(
+                &host,
+                &mut rev_src,
+                &[LocatorSegment::DocumentPage { page: 1 }],
+            )
             .expect("resolve_locator_text")
             .expect("page 1 resolved");
         assert_eq!(resolved.text, sink_ops.chunks[0].text);
@@ -1553,9 +1552,13 @@ mod tests {
         ];
 
         for (label, pdf_bytes) in cases {
-            let (outcome, sink_ops) =
-                run_extract(&plugin, pdf_bytes, ReadPlan::Full, AntiBombLimits::default())
-                    .expect("scanned image-only pdf should escalate cleanly");
+            let (outcome, sink_ops) = run_extract(
+                &plugin,
+                pdf_bytes,
+                ReadPlan::Full,
+                AntiBombLimits::default(),
+            )
+            .expect("scanned image-only pdf should escalate cleanly");
             assert!(
                 matches!(
                     outcome,
@@ -1684,7 +1687,8 @@ mod tests {
         let mut builder = TestPdfBuilder::new();
         builder.push_obj(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
         builder.push_obj(b"2 0 obj\n<< /Type /Pages /Kids [4 0 R] /Count 1 >>\nendobj\n");
-        builder.push_obj(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+        builder
+            .push_obj(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
         builder.push_obj(
             b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 5 0 R >>\nendobj\n",
         );
@@ -1735,7 +1739,9 @@ mod tests {
         assert_eq!(out, "--😀A");
 
         assert!(!has_meaningful_text(""));
-        assert!(!has_meaningful_text(" \t\r\n\x01\u{00AD}\u{200B}\u{FEFF}\u{FFFD}"));
+        assert!(!has_meaningful_text(
+            " \t\r\n\x01\u{00AD}\u{200B}\u{FEFF}\u{FFFD}"
+        ));
         assert!(has_meaningful_text(" \u{200B}a"));
     }
 
@@ -1745,9 +1751,13 @@ mod tests {
 
         // 1. Truly blank PDF (no text, no images) -> Completed(encoding: None), no escalation
         let blank_pdf = build_pdf_with_pages(&[""], false);
-        let (blank_outcome, blank_sink_ops) =
-            run_extract(&plugin, blank_pdf, ReadPlan::Full, AntiBombLimits::default())
-                .expect("blank pdf should complete");
+        let (blank_outcome, blank_sink_ops) = run_extract(
+            &plugin,
+            blank_pdf,
+            ReadPlan::Full,
+            AntiBombLimits::default(),
+        )
+        .expect("blank pdf should complete");
         assert_eq!(
             blank_outcome,
             ExtractOutcome::Completed {
@@ -1765,9 +1775,13 @@ mod tests {
             Some(" BT /F1 12 Tf 72 600 Td (MixedText-5111-1111) Tj ET"),
             0,
         );
-        let (mixed_outcome, mixed_sink_ops) =
-            run_extract(&plugin, mixed_pdf, ReadPlan::Full, AntiBombLimits::default())
-                .expect("mixed image+text pdf should complete");
+        let (mixed_outcome, mixed_sink_ops) = run_extract(
+            &plugin,
+            mixed_pdf,
+            ReadPlan::Full,
+            AntiBombLimits::default(),
+        )
+        .expect("mixed image+text pdf should complete");
         assert_eq!(
             mixed_outcome,
             ExtractOutcome::Completed {
@@ -1778,6 +1792,10 @@ mod tests {
         );
         assert!(mixed_sink_ops.escalated.is_none());
         assert_eq!(mixed_sink_ops.chunks.len(), 1);
-        assert!(mixed_sink_ops.chunks[0].text.contains("MixedText-5111-1111"));
+        assert!(
+            mixed_sink_ops.chunks[0]
+                .text
+                .contains("MixedText-5111-1111")
+        );
     }
 }

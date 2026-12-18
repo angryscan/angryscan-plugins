@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "per_mode": {
+      "type": "string",
+      "enum": ["standalone", "boost", "off"],
+      "default": "standalone",
+      "title": "Person entity mode",
+      "description": "Controls how person (PER) NER spans are emitted: standalone findings, boost-only signals, or disabled.",
+      "x-ads-widget": "select",
+      "x-ads-i18n-key": "per-mode"
+    },
+    "org_mode": {
+      "type": "string",
+      "enum": ["boost", "standalone", "off"],
+      "default": "boost",
+      "title": "Organization entity mode",
+      "description": "Controls how organization (ORG) NER spans are emitted: boost-only signals, standalone findings, or disabled.",
+      "x-ads-widget": "select",
+      "x-ads-i18n-key": "org-mode"
+    },
+    "loc_mode": {
+      "type": "string",
+      "enum": ["boost", "off"],
+      "default": "boost",
+      "title": "Location/address entity mode",
+      "description": "Controls whether location/address (LOC) NER spans are emitted as boost-only signals or disabled.",
+      "x-ads-widget": "select",
+      "x-ads-i18n-key": "loc-mode"
+    },
+    "pre_filter": {
+      "type": "string",
+      "enum": ["auto", "off"],
+      "default": "auto",
+      "title": "Deterministic chunk pre-filter",
+      "description": "When set to auto, skips chunks with non-prose payloads such as hex/base64 blobs or bare numbers before ONNX inference.",
+      "x-ads-widget": "select",
+      "x-ads-i18n-key": "pre-filter"
+    },
+    "max_concurrent_inferences": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2,
+      "default": 1,
+      "title": "Maximum concurrent ONNX inferences",
+      "description": "Upper bound on parallel ONNX Runtime inference executions (1 for 8 GB RAM budget, up to 2).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-concurrent-inferences"
+    },
+    "temperature": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 10,
+      "default": 1.0,
+      "title": "Softmax calibration temperature",
+      "description": "Fixed temperature scaling factor T applied to token logits before softmax probability calculation.",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "temperature"
+    },
+    "pi_cal": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "exclusiveMaximum": 1,
+      "default": 0.15,
+      "title": "Default span calibration prior",
+      "description": "Default span-level calibration prior pi_cal used in external_llr = logit(p_cal) - logit(pi_cal).",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "pi-cal"
+    },
+    "pi_cal_per": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "exclusiveMaximum": 1,
+      "title": "Person span calibration prior",
+      "description": "Optional per-class span calibration prior override for PER spans (falls back to pi_cal).",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "pi-cal-per"
+    },
+    "pi_cal_org": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "exclusiveMaximum": 1,
+      "title": "Organization span calibration prior",
+      "description": "Optional per-class span calibration prior override for ORG spans (falls back to pi_cal).",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "pi-cal-org"
+    },
+    "pi_cal_loc": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "exclusiveMaximum": 1,
+      "title": "Location span calibration prior",
+      "description": "Optional per-class span calibration prior override for LOC spans (falls back to pi_cal).",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "pi-cal-loc"
+    }
+  }
+}

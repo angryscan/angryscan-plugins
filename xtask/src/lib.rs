@@ -1,6 +1,21 @@
 //! Workspace automation (`xtask`) for building, Ed25519-signing, and verifying `.adsbundle`
 //! plugin archives compatible with `ads_plugin::registry`.
 
+pub mod ner_model;
+pub mod onnxruntime;
+
+pub use ner_model::{
+    COMMERCIAL_ALLOWED_LICENSES, FetchNerModelOptions, FetchNerModelReport, MAX_MODEL_DISK_BYTES,
+    ModelProvenance, ProvenanceArtifact, ProvenanceDataset, default_ner_model_cache_dir,
+    fetch_ner_model, parse_and_validate_provenance, read_and_validate_provenance,
+    verify_train_ids_against_holdout_jsonl,
+};
+pub use onnxruntime::{
+    ONNXRUNTIME_TARGETS, ONNXRUNTIME_VERSION, OnnxRuntimeTargetSpec,
+    default_onnxruntime_cache_root, default_onnxruntime_target_dir,
+    extract_onnxruntime_lib_from_archive, fetch_onnxruntime, onnxruntime_target_spec,
+};
+
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -941,7 +956,7 @@ fn append_tar_bytes<W: Write>(
     Ok(())
 }
 
-fn sha256_and_size(path: &Path) -> Result<(String, u64), String> {
+pub(crate) fn sha256_and_size(path: &Path) -> Result<(String, u64), String> {
     let mut file = File::open(path)
         .map_err(|err| format!("failed to open '{}' for hashing: {err}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -1025,12 +1040,11 @@ pub const LIBARCHIVE_TARBALL_URL: &str =
 pub const LIBARCHIVE_TARBALL_SHA256: &str =
     "bde832a5e3344dc723cfe9cc37f8e54bde04565bfe6f136bc1bd31ab352e9fab";
 
-/// Resolves the default user cache directory for pinned `libarchive` sources.
-pub fn default_libarchive_cache_dir() -> Result<PathBuf, String> {
+pub(crate) fn user_cache_base_dir() -> Result<PathBuf, String> {
     let xdg = std::env::var("XDG_CACHE_HOME").ok();
     let home = std::env::var("HOME").ok();
     let local_app_data = std::env::var("LOCALAPPDATA").ok();
-    default_libarchive_cache_dir_from(
+    user_cache_base_dir_from(
         xdg.as_deref(),
         home.as_deref(),
         local_app_data.as_deref(),
@@ -1043,36 +1057,42 @@ pub fn default_libarchive_cache_dir() -> Result<PathBuf, String> {
     })
 }
 
+pub(crate) fn user_cache_base_dir_from(
+    xdg_cache_home: Option<&str>,
+    home: Option<&str>,
+    local_app_data: Option<&str>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if is_windows && let Some(dir) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(xdg) = xdg_cache_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg));
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(h).join(".cache"));
+    }
+    None
+}
+
+/// Resolves the default user cache directory for pinned `libarchive` sources.
+pub fn default_libarchive_cache_dir() -> Result<PathBuf, String> {
+    Ok(user_cache_base_dir()?
+        .join("angryscan-libarchive")
+        .join(format!("libarchive-{LIBARCHIVE_VERSION}")))
+}
+
+#[cfg(test)]
 fn default_libarchive_cache_dir_from(
     xdg_cache_home: Option<&str>,
     home: Option<&str>,
     local_app_data: Option<&str>,
     is_windows: bool,
 ) -> Option<PathBuf> {
-    let version_dir = format!("libarchive-{LIBARCHIVE_VERSION}");
-    if is_windows && let Some(dir) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(
-            PathBuf::from(dir)
-                .join("angryscan-libarchive")
-                .join(&version_dir),
-        );
-    }
-    if let Some(xdg) = xdg_cache_home.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(
-            PathBuf::from(xdg)
-                .join("angryscan-libarchive")
-                .join(&version_dir),
-        );
-    }
-    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(
-            PathBuf::from(h)
-                .join(".cache")
-                .join("angryscan-libarchive")
-                .join(&version_dir),
-        );
-    }
-    None
+    user_cache_base_dir_from(xdg_cache_home, home, local_app_data, is_windows).map(|base| {
+        base.join("angryscan-libarchive")
+            .join(format!("libarchive-{LIBARCHIVE_VERSION}"))
+    })
 }
 
 /// Verifies that `path` has the expected lowercase SHA-256 hex digest.
@@ -1180,7 +1200,7 @@ pub fn fetch_libarchive(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
     Ok(target_dir)
 }
 
-fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
+pub(crate) fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
     let curl_cmd = if cfg!(windows) { "curl.exe" } else { "curl" };
     let curl_res = Command::new(curl_cmd)
         .arg("-fsSL")
@@ -1737,5 +1757,95 @@ requires_random_access = false
             fs::read(&sentinel).expect("sentinel preserved"),
             b"do not delete"
         );
+    }
+
+    #[test]
+    fn discover_workspace_plugins_finds_onnx_ner_analyzer_and_packages_companions() {
+        let ws = workspace_root();
+        let discovered = discover_workspace_plugins(&ws).expect("discover plugins");
+        let expected_dir = ws.join("plugins/analyzers/ads-analyzer-onnx-ner");
+        assert!(
+            discovered.contains(&expected_dir),
+            "expected discover_workspace_plugins to find '{}', got: {discovered:?}",
+            expected_dir.display()
+        );
+        assert_eq!(
+            resolve_plugin_dir(&ws, "ads-analyzer-onnx-ner").expect("resolve analyzer by id"),
+            expected_dir
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let fake_so = tmp.path().join("libads_analyzer_onnx_ner.so");
+        let fake_ort = tmp.path().join("libonnxruntime.so");
+        let fake_model = tmp.path().join("model.int8.onnx");
+        let fake_tok = tmp.path().join("tokenizer.json");
+        let fake_cfg = tmp.path().join("config.json");
+        fs::write(&fake_so, b"ELF-ANALYZER").expect("write fake analyzer");
+        fs::write(&fake_ort, b"ELF-ORT").expect("write fake ort");
+        fs::write(&fake_model, b"ONNX-INT8").expect("write fake onnx");
+        fs::write(&fake_tok, b"{}").expect("write fake tokenizer");
+        fs::write(&fake_cfg, b"{}").expect("write fake config");
+
+        let keypair = generate_keypair().expect("keygen");
+        let bundle_path = tmp.path().join("ads-analyzer-onnx-ner.adsbundle");
+        let report = build_and_sign_bundle(&BundleBuildOptions {
+            workspace_root: ws,
+            output_path: bundle_path.clone(),
+            release: false,
+            modules: vec![ModulePackageInput {
+                plugin_dir: expected_dir,
+                artifact_path: Some(fake_so),
+                target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                extra_companions: vec![
+                    CompanionSpec {
+                        source_path: fake_ort,
+                        install_relpath: String::from("libonnxruntime.so"),
+                    },
+                    CompanionSpec {
+                        source_path: fake_model,
+                        install_relpath: String::from("model.int8.onnx"),
+                    },
+                    CompanionSpec {
+                        source_path: fake_tok,
+                        install_relpath: String::from("tokenizer.json"),
+                    },
+                    CompanionSpec {
+                        source_path: fake_cfg,
+                        install_relpath: String::from("config.json"),
+                    },
+                ],
+            }],
+            signing_key_bytes: keypair.signing_key_bytes,
+            generated_at: Some(String::from("2026-01-01T00:00:00Z")),
+            validate_wasm: false,
+        })
+        .expect("build and sign analyzer bundle");
+
+        assert_eq!(report.module_count, 1);
+        assert_eq!(report.artifact_count, 9); // .so + manifest + schema + 2 locales + 4 companions
+
+        let staging = tmp.path().join("verify");
+        self_verify_bundle(&bundle_path, &report.verifying_key_bytes, &staging)
+            .expect("verify analyzer bundle");
+
+        let installed_dir = staging.join("modules/ads-analyzer-onnx-ner");
+        for rel in [
+            "libads_analyzer_onnx_ner.so",
+            "manifest.toml",
+            "config.schema.json",
+            "locales/en.ftl",
+            "locales/ru.ftl",
+            "libonnxruntime.so",
+            "model.int8.onnx",
+            "tokenizer.json",
+            "config.json",
+            "bundle-index.json",
+            "bundle-index.sig",
+        ] {
+            assert!(
+                installed_dir.join(rel).is_file(),
+                "missing installed file '{rel}'"
+            );
+        }
     }
 }

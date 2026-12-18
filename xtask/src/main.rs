@@ -6,10 +6,10 @@ use std::process::ExitCode;
 use ads_plugin::manifest::PluginAbi;
 use clap::{Args, Parser, Subcommand};
 use xtask::{
-    BundleBuildOptions, ModulePackageInput, build_and_sign_bundle, discover_workspace_plugins,
-    fetch_libarchive, generate_keypair, parse_companion_arg, parse_signing_key_hex,
-    read_plugin_manifest, read_signing_key_file, resolve_plugin_dir, self_verify_bundle,
-    write_keypair_to_dir,
+    BundleBuildOptions, FetchNerModelOptions, ModulePackageInput, build_and_sign_bundle,
+    discover_workspace_plugins, fetch_libarchive, fetch_ner_model, fetch_onnxruntime,
+    generate_keypair, parse_companion_arg, parse_signing_key_hex, read_plugin_manifest,
+    read_signing_key_file, resolve_plugin_dir, self_verify_bundle, write_keypair_to_dir,
 };
 
 #[derive(Debug, Parser)]
@@ -37,6 +37,30 @@ enum Commands {
         /// Optional destination directory (defaults to `$XDG_CACHE_HOME/angryscan-libarchive/libarchive-3.8.1`).
         #[arg(long)]
         out_dir: Option<PathBuf>,
+    },
+    /// Download (or reuse cached), SHA-256 verify, and extract pinned ONNX Runtime v1.20.1 shared library.
+    FetchOnnxruntime {
+        /// Optional Rust target triple (defaults to current host triple).
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional destination directory (defaults to `$XDG_CACHE_HOME/angryscan-onnxruntime/1.20.1/<target>`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Validate `MODEL_PROVENANCE.toml` (commercial license allowlist, size, SHA-256, 0 holdout overlap) and fetch/verify NER model artifacts.
+    FetchNerModel {
+        /// Path to `MODEL_PROVENANCE.toml` (defaults to `plugins/analyzers/ads-analyzer-onnx-ner/MODEL_PROVENANCE.toml`).
+        #[arg(long)]
+        provenance: Option<PathBuf>,
+        /// Optional local directory containing prebuilt model artifacts.
+        #[arg(long)]
+        local_dir: Option<PathBuf>,
+        /// Optional destination directory to copy verified artifacts into.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Optional path to `angryscan-benchmarks` root for holdout overlap verification.
+        #[arg(long)]
+        benchmarks_dir: Option<PathBuf>,
     },
 }
 
@@ -119,6 +143,36 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::FetchLibarchive { out_dir } => {
             let path = fetch_libarchive(out_dir.as_deref())?;
             println!("libarchive_src_dir={}", path.display());
+            Ok(())
+        }
+        Commands::FetchOnnxruntime { target, out_dir } => {
+            let lib_path = fetch_onnxruntime(target.as_deref(), out_dir.as_deref())?;
+            println!("onnxruntime_lib={}", lib_path.display());
+            Ok(())
+        }
+        Commands::FetchNerModel {
+            provenance,
+            local_dir,
+            out_dir,
+            benchmarks_dir,
+        } => {
+            let provenance_path = provenance.unwrap_or_else(|| {
+                workspace_root.join("plugins/analyzers/ads-analyzer-onnx-ner/MODEL_PROVENANCE.toml")
+            });
+            let report = fetch_ner_model(&FetchNerModelOptions {
+                provenance_path,
+                local_dir,
+                out_dir,
+                benchmarks_dir,
+                workspace_root,
+            })?;
+            println!(
+                "model_id={} model_dir={} verified_artifacts={} holdout_docs_checked={}",
+                report.model_id,
+                report.model_dir.display(),
+                report.verified_artifacts,
+                report.holdout_docs_checked
+            );
             Ok(())
         }
     }

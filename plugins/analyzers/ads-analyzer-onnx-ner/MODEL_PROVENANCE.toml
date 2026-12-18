@@ -1,0 +1,63 @@
+schema_version = 1
+model_id = "rubert-tiny2-ner-int8-v1"
+base_model = "cointegrated/rubert-tiny2"
+base_model_license = "MIT"
+model_license = "MIT"
+architecture = "bert-wordpiece-int8"
+max_disk_bytes = 104857600
+allowed_licenses = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC-BY-4.0",
+    "CC-BY-2.5",
+    "CC0-1.0",
+    "AFL-3.0",
+]
+download_url = "https://github.com/angryscan/angryscan-plugins/releases/download/model-rubert-tiny2-ner-int8-v1"
+
+[[datasets]]
+id = "tab-train"
+license = "MIT"
+split = "train"
+docs = 1014
+holdout_overlap_checked = true
+holdout_overlap_count = 0
+
+[[datasets]]
+id = "nerel-v1.1-train"
+license = "CC-BY-2.5"
+split = "train"
+docs = 746
+holdout_overlap_checked = true
+holdout_overlap_count = 0
+attribution = "Russian Wikinews texts via NEREL (CC-BY-2.5)"
+
+[[datasets]]
+id = "angryscan-tier-s-train"
+license = "Apache-2.0"
+split = "train"
+docs = 251
+holdout_overlap_checked = true
+holdout_overlap_count = 0
+
+[[artifacts]]
+filename = "model.int8.onnx"
+size_bytes = 29269168
+sha256 = "df30091c9100949c1dce120875919bb7e41383ec9ccce3eec7d80ebb8bbd0662"
+
+[[artifacts]]
+filename = "tokenizer.json"
+size_bytes = 2413704
+sha256 = "b1016b758ce31d39c2064b735bf278c7e9b98d0d2f2f57038cb2cdbaa8027960"
+
+[[artifacts]]
+filename = "config.json"
+size_bytes = 1043
+sha256 = "0f517daa460dde376878bf09ae0aaa3fc8d05be4ed35b871942b3a20291692d5"
+
+[[artifacts]]
+filename = "train_doc_ids.json"
+size_bytes = 41583
+sha256 = "04ab900baef59f1d4eb0e621d106ca5f64869b73670776be4ce4f8cd92917728"
