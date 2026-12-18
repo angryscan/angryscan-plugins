@@ -48,6 +48,53 @@
       "description": "Upper bound on parallel ONNX Runtime inference executions (1 for 8 GB RAM budget, up to 2).",
       "x-ads-widget": "integer",
       "x-ads-i18n-key": "max-concurrent-inferences"
+    },
+    "temperature": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 10,
+      "default": 1.0,
+      "title": "Softmax calibration temperature",
+      "description": "Fixed temperature scaling factor T applied to token logits before softmax probability calculation.",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "temperature"
+    },
+    "pi_cal": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "exclusiveMaximum": 1,
+      "default": 0.15,
+      "title": "Default span calibration prior",
+      "description": "Default span-level calibration prior pi_cal used in external_llr = logit(p_cal) - logit(pi_cal).",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "pi-cal"
+    },
+    "pi_cal_per": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "exclusiveMaximum": 1,
+      "title": "Person span calibration prior",
+      "description": "Optional per-class span calibration prior override for PER spans (falls back to pi_cal).",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "pi-cal-per"
+    },
+    "pi_cal_org": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "exclusiveMaximum": 1,
+      "title": "Organization span calibration prior",
+      "description": "Optional per-class span calibration prior override for ORG spans (falls back to pi_cal).",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "pi-cal-org"
+    },
+    "pi_cal_loc": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "exclusiveMaximum": 1,
+      "title": "Location span calibration prior",
+      "description": "Optional per-class span calibration prior override for LOC spans (falls back to pi_cal).",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "pi-cal-loc"
     }
   }
 }

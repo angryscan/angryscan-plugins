@@ -12,3 +12,18 @@ pre-filter = Deterministic chunk pre-filter
 
 max-concurrent-inferences = Maximum concurrent ONNX inferences
     .description = Upper bound on parallel ONNX Runtime inference executions (1 for 8 GB RAM budget, up to 2).
+
+temperature = Softmax calibration temperature
+    .description = Fixed temperature scaling factor T applied to token logits before softmax probability calculation.
+
+pi-cal = Default span calibration prior
+    .description = Default span-level calibration prior pi_cal used in external_llr = logit(p_cal) - logit(pi_cal).
+
+pi-cal-per = Person span calibration prior
+    .description = Optional per-class span calibration prior override for PER spans (falls back to pi_cal).
+
+pi-cal-org = Organization span calibration prior
+    .description = Optional per-class span calibration prior override for ORG spans (falls back to pi_cal).
+
+pi-cal-loc = Location span calibration prior
+    .description = Optional per-class span calibration prior override for LOC spans (falls back to pi_cal).

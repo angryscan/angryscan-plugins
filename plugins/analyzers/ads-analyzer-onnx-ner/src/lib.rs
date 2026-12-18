@@ -1,116 +1,39 @@
 //! CPU-only INT8 ONNX NER analyzer plugin (`ADS_ABI_V1` v1.2).
-//!
-//! Task 3.1 scaffold: exports a valid `ADS_ABI_V1` v1.2 `AnalyzerPlugin` C-ABI entrypoint,
-//! configuration parsing/validation, manifest, JSON Schema, Fluent locales, and model provenance.
-//! Full ONNX Runtime (`ort`) and `tokenizers` inference integration is implemented in task 3.2.
+
+pub mod config;
+pub mod postprocess;
+pub mod prefilter;
+pub mod runtime;
+
+pub use config::{LocMode, OnnxNerConfig, OrgMode, PerMode, PreFilterMode};
+
+use std::path::Path;
 
 use ads_plugin_sdk::{
     AnalyzerPlugin, ChunkInput, HostContext, NativePlugin, SdkError, SdkResult, SpanFinding,
 };
-use serde::Deserialize;
 
-/// Entity emission mode for person (`PER`) spans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PerMode {
-    /// Emit as standalone spans (without `ADS_SPAN_SIGNAL_BOOST_ONLY`).
-    #[default]
-    Standalone,
-    /// Emit with `ADS_SPAN_SIGNAL_BOOST_ONLY`.
-    Boost,
-    /// Suppress person spans.
-    Off,
-}
-
-/// Entity emission mode for organization (`ORG`) spans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OrgMode {
-    /// Emit with `ADS_SPAN_SIGNAL_BOOST_ONLY`.
-    #[default]
-    Boost,
-    /// Emit as standalone spans (without `ADS_SPAN_SIGNAL_BOOST_ONLY`).
-    Standalone,
-    /// Suppress organization spans.
-    Off,
-}
-
-/// Entity emission mode for location/address (`LOC`) spans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LocMode {
-    /// Emit with `ADS_SPAN_SIGNAL_BOOST_ONLY`.
-    #[default]
-    Boost,
-    /// Suppress location spans.
-    Off,
-}
-
-/// Deterministic chunk pre-filter mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PreFilterMode {
-    /// Skip chunks without prose text (hex/base64/digits/URLs).
-    #[default]
-    Auto,
-    /// Disable pre-filtering.
-    Off,
-}
-
-/// Runtime configuration parsed from JSON (`config.schema.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct OnnxNerConfig {
-    /// Person entity emission mode.
-    pub per_mode: PerMode,
-    /// Organization entity emission mode.
-    pub org_mode: OrgMode,
-    /// Location/address entity emission mode.
-    pub loc_mode: LocMode,
-    /// Deterministic pre-filter mode.
-    pub pre_filter: PreFilterMode,
-    /// Maximum concurrent ONNX inference calls (`1..=2`).
-    pub max_concurrent_inferences: u8,
-}
-
-impl Default for OnnxNerConfig {
-    fn default() -> Self {
-        Self {
-            per_mode: PerMode::Standalone,
-            org_mode: OrgMode::Boost,
-            loc_mode: LocMode::Boost,
-            pre_filter: PreFilterMode::Auto,
-            max_concurrent_inferences: 1,
-        }
-    }
-}
-
-impl OnnxNerConfig {
-    /// Parses and validates configuration JSON bytes.
-    pub fn from_json_slice(cfg_json: &[u8]) -> SdkResult<Self> {
-        let config: Self = if cfg_json.is_empty() {
-            Self::default()
-        } else {
-            serde_json::from_slice(cfg_json).map_err(|err| {
-                SdkError::invalid_argument(format!("invalid onnx-ner plugin config JSON: {err}"))
-            })?
-        };
-        if !(1..=2).contains(&config.max_concurrent_inferences) {
-            return Err(SdkError::invalid_argument(
-                "invalid onnx-ner config: max_concurrent_inferences must be in 1..=2",
-            ));
-        }
-        Ok(config)
-    }
-}
+use crate::runtime::OnnxNerRuntime;
 
 /// Native `ADS_ABI_V1` v1.2 ONNX NER analyzer plugin.
 #[derive(Debug)]
 pub struct OnnxNerAnalyzer {
     config: OnnxNerConfig,
+    runtime: OnnxNerRuntime,
 }
 
 impl OnnxNerAnalyzer {
+    /// Initializes an [`OnnxNerAnalyzer`] directly from an explicit module directory path and JSON
+    /// configuration bytes.
+    pub fn init_with_module_dir(module_dir: &Path, cfg_json: &[u8]) -> SdkResult<Self> {
+        let dir_str = module_dir.to_str().ok_or_else(|| {
+            SdkError::invalid_argument("onnx-ner module_dir path must be valid UTF-8")
+        })?;
+        let config = OnnxNerConfig::from_json_slice(cfg_json)?;
+        let runtime = OnnxNerRuntime::load(dir_str, &config)?;
+        Ok(Self { config, runtime })
+    }
+
     /// Returns the active validated configuration.
     #[must_use]
     pub const fn config(&self) -> &OnnxNerConfig {
@@ -119,16 +42,31 @@ impl OnnxNerAnalyzer {
 }
 
 impl NativePlugin for OnnxNerAnalyzer {
-    fn init(_host: &HostContext<'_>, cfg_json: &[u8]) -> SdkResult<Self> {
+    fn init(host: &HostContext<'_>, cfg_json: &[u8]) -> SdkResult<Self> {
         let config = OnnxNerConfig::from_json_slice(cfg_json)?;
-        Ok(Self { config })
+        let module_dir = host.module_dir().ok_or_else(|| {
+            SdkError::invalid_argument(
+                "onnx-ner plugin requires ADS_ABI_V1 v1.2 host module_dir_utf8",
+            )
+        })?;
+        let runtime = OnnxNerRuntime::load(module_dir, &config)?;
+        Ok(Self { config, runtime })
     }
 }
 
 impl AnalyzerPlugin for OnnxNerAnalyzer {
-    fn analyze_batch(&self, _chunks: &[ChunkInput<'_>]) -> SdkResult<Vec<SpanFinding>> {
-        // Stub implementation for task 3.1; ONNX Runtime + tokenizers inference lands in task 3.2.
-        Ok(Vec::new())
+    fn analyze_batch(&self, chunks: &[ChunkInput<'_>]) -> SdkResult<Vec<SpanFinding>> {
+        let mut findings = Vec::new();
+        for chunk in chunks {
+            let Ok(text) = std::str::from_utf8(chunk.data) else {
+                continue;
+            };
+            let chunk_findings = self
+                .runtime
+                .analyze_text(chunk.chunk_id, text, &self.config)?;
+            findings.extend(chunk_findings);
+        }
+        Ok(findings)
     }
 }
 
@@ -148,7 +86,7 @@ mod tests {
     use ads_plugin::manifest::{
         ConfigSchema, PluginAbi, PluginIsolation, PluginKind, PluginLocales, PluginManifest,
     };
-    use ads_plugin_sdk::{AnalyzerPlugin, ChunkInput, HostContext, NativePlugin};
+    use ads_plugin_sdk::{HostContext, NativePlugin};
     use serde_json::{Value, json};
 
     use super::{LocMode, OnnxNerAnalyzer, OnnxNerConfig, OrgMode, PerMode, PreFilterMode};
@@ -212,7 +150,9 @@ mod tests {
                 "org_mode": "boost",
                 "loc_mode": "boost",
                 "pre_filter": "auto",
-                "max_concurrent_inferences": 1
+                "max_concurrent_inferences": 1,
+                "temperature": 1.0,
+                "pi_cal": 0.15
             }))
             .expect("default config must be valid");
         schema
@@ -221,7 +161,12 @@ mod tests {
                 "org_mode": "standalone",
                 "loc_mode": "off",
                 "pre_filter": "off",
-                "max_concurrent_inferences": 2
+                "max_concurrent_inferences": 2,
+                "temperature": 1.5,
+                "pi_cal": 0.2,
+                "pi_cal_per": 0.18,
+                "pi_cal_org": 0.12,
+                "pi_cal_loc": 0.1
             }))
             .expect("override config must be valid");
 
@@ -254,8 +199,8 @@ mod tests {
         let ru_fields = schema
             .ui_descriptors(Some(&locales), "ru")
             .expect("ru UI descriptors");
-        assert_eq!(en_fields.len(), 5);
-        assert_eq!(ru_fields.len(), 5);
+        assert_eq!(en_fields.len(), 10);
+        assert_eq!(ru_fields.len(), 10);
         for (en, ru) in en_fields.iter().zip(ru_fields.iter()) {
             assert_ne!(en.label, "");
             assert!(en.description.as_deref().is_some_and(|d| !d.is_empty()));
@@ -270,27 +215,27 @@ mod tests {
     }
 
     #[test]
-    fn analyzer_stub_initializes_and_validates_config() {
+    fn config_parsing_and_missing_module_dir_rejection() {
+        let cfg = OnnxNerConfig::from_json_slice(b"{}").expect("default config");
+        assert_eq!(cfg, OnnxNerConfig::default());
+        assert_eq!(cfg.per_mode, PerMode::Standalone);
+        assert_eq!(cfg.org_mode, OrgMode::Boost);
+        assert_eq!(cfg.loc_mode, LocMode::Boost);
+        assert_eq!(cfg.pre_filter, PreFilterMode::Auto);
+        assert_eq!(cfg.max_concurrent_inferences, 1);
+
+        assert!(OnnxNerConfig::from_json_slice(br#"{"max_concurrent_inferences": 0}"#).is_err());
+        assert!(OnnxNerConfig::from_json_slice(br#"{"temperature": 0.0}"#).is_err());
+        assert!(OnnxNerConfig::from_json_slice(br#"{"pi_cal": 1.0}"#).is_err());
+
+        // Init without host module_dir_utf8 must fail deterministically.
         let host = HostContext::empty();
-        let plugin = OnnxNerAnalyzer::init(&host, b"{}").expect("init with default config");
-        assert_eq!(plugin.config(), &OnnxNerConfig::default());
-        assert_eq!(plugin.config().per_mode, PerMode::Standalone);
-        assert_eq!(plugin.config().org_mode, OrgMode::Boost);
-        assert_eq!(plugin.config().loc_mode, LocMode::Boost);
-        assert_eq!(plugin.config().pre_filter, PreFilterMode::Auto);
-        assert_eq!(plugin.config().max_concurrent_inferences, 1);
+        assert!(OnnxNerAnalyzer::init(&host, b"{}").is_err());
 
-        let chunk = ChunkInput {
-            chunk_id: 1,
-            data: "Иван Петров".as_bytes(),
-            field_name: Some("full_name"),
-        };
-        let findings = plugin
-            .analyze_batch(&[chunk])
-            .expect("stub analyze_batch must succeed");
-        assert_eq!(findings.len(), 0);
-
-        let invalid = OnnxNerAnalyzer::init(&host, br#"{"max_concurrent_inferences": 0}"#);
-        assert!(invalid.is_err());
+        // Parent traversal must be rejected.
+        assert!(
+            crate::runtime::resolve_module_artifacts("/tmp/../etc").is_err(),
+            "parent dir traversal must be rejected"
+        );
     }
 }
