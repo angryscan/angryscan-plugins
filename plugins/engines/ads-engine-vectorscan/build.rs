@@ -113,8 +113,13 @@ fn configure_target_cmake(
             config.define("FAT_RUNTIME", "ON");
         }
     } else if target.contains("windows") && target.contains("gnullvm") {
+        // FAT_RUNTIME is not supported on PE/COFF (Windows), so build the Windows bundle
+        // without unconditional AVX/AVX2/AVX-512 instructions.
         config
             .define("FAT_RUNTIME", "OFF")
+            .define("BUILD_AVX2", "OFF")
+            .define("BUILD_AVX512", "OFF")
+            .define("BUILD_AVX512VBMI", "OFF")
             .cflag("-mssse3")
             .cxxflag("-mssse3");
         if let Ok(generator) = env::var("CMAKE_GENERATOR")

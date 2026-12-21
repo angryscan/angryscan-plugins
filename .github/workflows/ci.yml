@@ -463,7 +463,7 @@ jobs:
           cargo build --release --lib -p ads-engine-vectorscan --target x86_64-pc-windows-gnullvm
           test -f target/x86_64-pc-windows-gnullvm/release/ads_engine_vectorscan.dll
 
-      - name: Audit Windows DLL imports & verify no AVX/AVX2/AVX-512 ymm/zmm instructions (llvm-objdump)
+      - name: Audit Windows DLL imports & verify 0 AVX/AVX2/AVX-512 ymm/zmm in libhs.a, crate objects, and static C++ runtime (llvm-objdump)
         shell: msys2 {0}
         run: |
           set -euo pipefail
@@ -496,16 +496,69 @@ jobs:
           done <<< "$IMPORTS"
           echo "Windows PE import audit passed ($COUNT OS/UCRT DLL imports)."
 
-          echo "=== Verifying absence of AVX/AVX2/AVX-512 (ymm/zmm) instructions in -mssse3 build ==="
-          DISASM="$(mktemp)"
-          trap 'rm -f "$DISASM"' EXIT
-          llvm-objdump -d "$DLL_PATH" > "$DISASM"
-          if grep -Eiq '\b[yz]mm[0-9]+\b' "$DISASM"; then
-            echo "::error::Unexpected AVX/AVX2/AVX-512 (ymm/zmm) instructions found in $DLL_PATH (-mssse3 build)"
-            grep -Eim 20 '\b[yz]mm[0-9]+\b' "$DISASM"
+          echo "=== Verifying 0 AVX/AVX2/AVX-512 (ymm/zmm) instructions in non-dispatched components ==="
+          echo "Note: auditing libhs.a, ads-engine-vectorscan crate objects (*.rcgu.o), libc++.a, and libunwind.a"
+          echo "      (Rust dependencies such as memchr use runtime CPUID dispatch for AVX2 paths)."
+
+          AUDIT_TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$AUDIT_TMPDIR"' EXIT
+
+          audit_no_avx_disasm() {
+            local label="$1"
+            shift
+            local disasm="$AUDIT_TMPDIR/disasm.txt"
+            llvm-objdump -d "$@" > "$disasm"
+            if ! grep -Eq '^[[:space:]]*[0-9a-fA-F]+:[[:space:]]+' "$disasm"; then
+              echo "::error::Disassembly output for $label is empty or contains no instructions"
+              exit 1
+            fi
+            if grep -Eiq '\b[yz]mm[0-9]+\b' "$disasm"; then
+              echo "::error::Unexpected AVX/AVX2/AVX-512 (ymm/zmm) instructions found in $label (-mssse3 build)"
+              grep -Eim 20 '\b[yz]mm[0-9]+\b' "$disasm"
+              exit 1
+            fi
+            local insn_count
+            insn_count="$(grep -Ec '^[[:space:]]*[0-9a-fA-F]+:[[:space:]]+' "$disasm")"
+            echo "OK: $label — $insn_count instructions disassembled, 0 ymm/zmm registers."
+          }
+
+          # 1. Vectorscan static library (libhs.a)
+          mapfile -t LIBHS_FILES < <(find target/x86_64-pc-windows-gnullvm/release/build -type f -name 'libhs.a' | sort)
+          if [[ ${#LIBHS_FILES[@]} -eq 0 ]]; then
+            echo "::error::No libhs.a found under target/x86_64-pc-windows-gnullvm/release/build"
             exit 1
           fi
-          echo "AVX/AVX2/AVX-512 register check passed (0 ymm/zmm instructions in -mssse3 build)."
+          for libhs in "${LIBHS_FILES[@]}"; do
+            audit_no_avx_disasm "Vectorscan static library ($libhs)" "$libhs"
+          done
+
+          # 2. ads-engine-vectorscan Rust crate objects (*.rcgu.o from .rlib)
+          RLIB_PATH="$(pwd)/target/x86_64-pc-windows-gnullvm/release/libads_engine_vectorscan.rlib"
+          if [[ ! -f "$RLIB_PATH" ]]; then
+            echo "::error::Crate rlib not found: $RLIB_PATH"
+            exit 1
+          fi
+          RLIB_DIR="$AUDIT_TMPDIR/rlib"
+          mkdir -p "$RLIB_DIR"
+          (cd "$RLIB_DIR" && llvm-ar x "$RLIB_PATH")
+          mapfile -t CRATE_OBJS < <(find "$RLIB_DIR" -maxdepth 1 -type f -name '*.rcgu.o' | sort)
+          if [[ ${#CRATE_OBJS[@]} -eq 0 ]]; then
+            echo "::error::No *.rcgu.o object files extracted from $RLIB_PATH"
+            exit 1
+          fi
+          audit_no_avx_disasm "ads-engine-vectorscan crate objects (${#CRATE_OBJS[@]} *.rcgu.o files)" "${CRATE_OBJS[@]}"
+
+          # 3. Static C++ runtime (libc++.a and libunwind.a)
+          for rt_lib in libc++.a libunwind.a; do
+            RT_PATH="$(clang++ --print-file-name="$rt_lib" | tr -d '\r')"
+            if [[ -z "$RT_PATH" ]] || ! test -f "$RT_PATH"; then
+              echo "::error::Static C++ runtime library '$rt_lib' not found (clang++ --print-file-name returned: '$RT_PATH')"
+              exit 1
+            fi
+            audit_no_avx_disasm "static C++ runtime ($rt_lib: $RT_PATH)" "$RT_PATH"
+          done
+
+          echo "AVX/AVX2/AVX-512 audit passed: 0 ymm/zmm instructions in libhs.a, ads-engine-vectorscan crate objects, libc++.a, and libunwind.a."
 
       - name: Package and self-verify ads-engine-vectorscan .adsbundle (Windows MSVC target)
         shell: bash
