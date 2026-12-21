@@ -1,0 +1,16 @@
+id = "ads-engine-vectorscan"
+version = "0.1.0"
+kind = "engine"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["vectorscan"]
+description = "Statically linked BSD-3 Vectorscan 5.4.14 SIMD multi-pattern engine plugin."
+
+[engine]
+dialect = "vectorscan"
+supports_utf8 = true
+supports_som_leftmost = true
+min_cpu_features = ["ssse3"]
+estimated_db_mib = 4

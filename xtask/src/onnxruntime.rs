@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use flate2::read::GzDecoder;
 use tempfile::NamedTempFile;
 
-use crate::{download_url_to_file, host_target_triple, sha256_and_size, user_cache_base_dir};
+use crate::{download_url_to_file, host_target_triple, user_cache_base_dir};
 
 /// Pinned ONNX Runtime release version matching `ort` `api-20` (`ort_abi_version = "1.20"`).
 pub const ONNXRUNTIME_VERSION: &str = "1.20.1";
@@ -120,9 +120,15 @@ pub fn default_onnxruntime_target_dir(target_triple: &str) -> Result<PathBuf, St
     Ok(default_onnxruntime_cache_root()?.join(target_triple))
 }
 
-fn validate_archive_entry_path(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_archive_entry_path(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
         return Err(format!("unsafe archive entry path '{raw}'"));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!(
+            "unsafe Windows drive prefix in archive entry '{raw}'"
+        ));
     }
     let mut normalized = Vec::new();
     for component in Path::new(raw).components() {
@@ -315,36 +321,15 @@ fn extract_from_zip(
     persist_staged_library(staged, dest_dir, spec)
 }
 
-fn verify_file_size_and_sha256(
-    path: &Path,
-    expected_size: u64,
-    expected_sha256: &str,
-) -> Result<(), String> {
-    let (actual_sha, actual_size) = sha256_and_size(path)?;
-    if actual_size != expected_size {
-        return Err(format!(
-            "size mismatch for '{}': expected {expected_size} bytes, got {actual_size}",
-            path.display(),
-        ));
-    }
-    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
-        return Err(format!(
-            "SHA-256 mismatch for '{}': expected {expected_sha256}, got {actual_sha}",
-            path.display(),
-        ));
-    }
-    Ok(())
-}
-
 fn verify_archive_size_and_sha256(path: &Path, spec: &OnnxRuntimeTargetSpec) -> Result<(), String> {
-    verify_file_size_and_sha256(path, spec.size_bytes, spec.sha256)
+    crate::verify_file_size_and_sha256(path, spec.size_bytes, spec.sha256)
 }
 
 fn verify_extracted_lib_size_and_sha256(
     path: &Path,
     spec: &OnnxRuntimeTargetSpec,
 ) -> Result<(), String> {
-    verify_file_size_and_sha256(
+    crate::verify_file_size_and_sha256(
         path,
         spec.extracted_lib_size_bytes,
         spec.extracted_lib_sha256,

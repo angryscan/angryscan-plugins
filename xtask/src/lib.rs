@@ -28,6 +28,7 @@ use ads_plugin::registry::{
     verify_adsbundle_file_streaming,
 };
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use flate2::read::GzDecoder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -89,8 +90,10 @@ pub struct ModulePackageInput {
     pub plugin_dir: PathBuf,
     /// Prebuilt primary artifact path; if `None`, `xtask` builds it with `cargo`.
     pub artifact_path: Option<PathBuf>,
-    /// Optional target triple override.
+    /// Optional target triple override for `cargo build --target`.
     pub target_triple: Option<String>,
+    /// Optional registry target triple override recorded in `index.json`.
+    pub registry_target_triple: Option<String>,
     /// Additional explicit companion files beyond auto-discovered `manifest.toml`,
     /// `config.schema.json`, and `locales/*.ftl`.
     pub extra_companions: Vec<CompanionSpec>,
@@ -744,6 +747,22 @@ pub fn build_and_sign_bundle(opts: &BundleBuildOptions) -> Result<BundleBuildRep
     })
 }
 
+fn resolve_registry_target_triple(
+    override_triple: Option<&str>,
+    fallback: String,
+) -> Result<String, String> {
+    match override_triple {
+        Some(triple) => {
+            let trimmed = triple.trim();
+            if trimmed.is_empty() {
+                return Err(String::from("registry_target_triple must not be empty"));
+            }
+            Ok(trimmed.to_owned())
+        }
+        None => Ok(fallback),
+    }
+}
+
 fn prepare_module_entry(
     opts: &BundleBuildOptions,
     module_input: &ModulePackageInput,
@@ -756,7 +775,7 @@ fn prepare_module_entry(
     let manifest = PluginManifest::from_toml_unchecked_core(&manifest_toml)
         .map_err(|err| format!("invalid manifest '{}': {err}", manifest_path.display()))?;
 
-    let (primary_path, target_triple) = match &module_input.artifact_path {
+    let (primary_path, built_target_triple) = match &module_input.artifact_path {
         Some(path) => {
             if !path.is_file() {
                 return Err(format!(
@@ -782,6 +801,10 @@ fn prepare_module_entry(
             opts.validate_wasm,
         )?,
     };
+    let target_triple = resolve_registry_target_triple(
+        module_input.registry_target_triple.as_deref(),
+        built_target_triple,
+    )?;
 
     let primary_filename = primary_path
         .file_name()
@@ -1040,6 +1063,20 @@ pub const LIBARCHIVE_TARBALL_URL: &str =
 pub const LIBARCHIVE_TARBALL_SHA256: &str =
     "bde832a5e3344dc723cfe9cc37f8e54bde04565bfe6f136bc1bd31ab352e9fab";
 
+/// Pinned upstream BSD-3 `VectorCamp/vectorscan` release version.
+pub const VECTORSCAN_VERSION: &str = "5.4.14";
+
+/// Official pinned `VectorCamp/vectorscan` source tarball URL.
+pub const VECTORSCAN_URL: &str =
+    "https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/5.4.14.tar.gz";
+
+/// Expected SHA-256 hex digest for `vectorscan-5.4.14.tar.gz`.
+pub const VECTORSCAN_SHA256: &str =
+    "8a035e5a7e769f3793d50645a17042bcd601a2f9835b32c535eae7b1a9b9f0e0";
+
+/// Expected exact byte size for `vectorscan-5.4.14.tar.gz`.
+pub const VECTORSCAN_SIZE_BYTES: u64 = 20_873_438;
+
 pub(crate) fn user_cache_base_dir() -> Result<PathBuf, String> {
     let xdg = std::env::var("XDG_CACHE_HOME").ok();
     let home = std::env::var("HOME").ok();
@@ -1095,6 +1132,26 @@ fn default_libarchive_cache_dir_from(
     })
 }
 
+/// Resolves the default user cache directory for pinned `vectorscan` sources.
+pub fn default_vectorscan_cache_dir() -> Result<PathBuf, String> {
+    Ok(user_cache_base_dir()?
+        .join("angryscan-vectorscan")
+        .join(format!("vectorscan-{VECTORSCAN_VERSION}")))
+}
+
+#[cfg(test)]
+fn default_vectorscan_cache_dir_from(
+    xdg_cache_home: Option<&str>,
+    home: Option<&str>,
+    local_app_data: Option<&str>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    user_cache_base_dir_from(xdg_cache_home, home, local_app_data, is_windows).map(|base| {
+        base.join("angryscan-vectorscan")
+            .join(format!("vectorscan-{VECTORSCAN_VERSION}"))
+    })
+}
+
 /// Verifies that `path` has the expected lowercase SHA-256 hex digest.
 pub fn verify_file_sha256(path: &Path, expected_sha256_hex: &str) -> Result<(), String> {
     let (actual, _) = sha256_and_size(path)?;
@@ -1107,15 +1164,45 @@ pub fn verify_file_sha256(path: &Path, expected_sha256_hex: &str) -> Result<(), 
     Ok(())
 }
 
-/// Downloads (if absent), SHA-256 verifies, and extracts pinned BSD-2 `libarchive` 3.8.1 sources
-/// into `dest_dir` (or the default cache directory when `None`). Idempotent.
-pub fn fetch_libarchive(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
-    let target_dir = match dest_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => default_libarchive_cache_dir()?,
-    };
+/// Verifies that `path` has both the expected exact byte size and lowercase SHA-256 hex digest.
+pub fn verify_file_size_and_sha256(
+    path: &Path,
+    expected_size_bytes: u64,
+    expected_sha256_hex: &str,
+) -> Result<(), String> {
+    let (actual_sha, actual_size) = sha256_and_size(path)?;
+    if actual_size != expected_size_bytes {
+        return Err(format!(
+            "byte size mismatch for '{}': expected {expected_size_bytes} bytes, got {actual_size} bytes",
+            path.display()
+        ));
+    }
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256_hex) {
+        return Err(format!(
+            "SHA-256 mismatch for '{}': expected {expected_sha256_hex}, got {actual_sha}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
 
-    if target_dir.join("CMakeLists.txt").is_file() && target_dir.join("libarchive").is_dir() {
+struct TarGzSourceSpec<'a> {
+    name: &'a str,
+    url: &'a str,
+    tarball_filename: &'a str,
+    extracted_dir_name: &'a str,
+    expected_sha256: &'a str,
+    expected_size_bytes: Option<u64>,
+    reuse_sibling_tarball: bool,
+    staging_prefix: &'a str,
+    is_valid_tree: fn(&Path) -> bool,
+}
+
+fn fetch_tar_gz_source_tree(
+    target_dir: PathBuf,
+    spec: &TarGzSourceSpec<'_>,
+) -> Result<PathBuf, String> {
+    if (spec.is_valid_tree)(&target_dir) {
         return Ok(target_dir);
     }
 
@@ -1130,8 +1217,9 @@ pub fn fetch_libarchive(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
             .map_err(|err| format!("failed to read '{}': {err}", target_dir.display()))?;
         if entries.next().is_some() {
             return Err(format!(
-                "target directory '{}' already exists, is not a valid libarchive source tree, and is not empty; refusing to overwrite",
-                target_dir.display()
+                "target directory '{}' already exists, is not a valid {} source tree, and is not empty; refusing to overwrite",
+                target_dir.display(),
+                spec.name
             ));
         }
     }
@@ -1144,7 +1232,7 @@ pub fn fetch_libarchive(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
         .map_err(|err| format!("failed to create '{}': {err}", parent_dir.display()))?;
 
     let staging = tempfile::Builder::new()
-        .prefix(".libarchive-fetch-")
+        .prefix(spec.staging_prefix)
         .tempdir_in(parent_dir)
         .map_err(|err| {
             format!(
@@ -1152,32 +1240,34 @@ pub fn fetch_libarchive(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
                 parent_dir.display()
             )
         })?;
-    let tarball_path = staging
-        .path()
-        .join(format!("libarchive-{LIBARCHIVE_VERSION}.tar.gz"));
 
-    download_url_to_file(LIBARCHIVE_TARBALL_URL, &tarball_path)?;
-    verify_file_sha256(&tarball_path, LIBARCHIVE_TARBALL_SHA256)?;
+    let verify_tarball = |path: &Path| match spec.expected_size_bytes {
+        Some(size) => verify_file_size_and_sha256(path, size, spec.expected_sha256),
+        None => verify_file_sha256(path, spec.expected_sha256),
+    };
+
+    let sibling_tarball = parent_dir.join(spec.tarball_filename);
+    let tarball_path = if spec.reuse_sibling_tarball && sibling_tarball.is_file() {
+        verify_tarball(&sibling_tarball)?;
+        sibling_tarball
+    } else {
+        let downloaded = staging.path().join(spec.tarball_filename);
+        download_url_to_file(spec.url, &downloaded)?;
+        verify_tarball(&downloaded)?;
+        downloaded
+    };
 
     let extract_root = staging.path().join("extract");
     fs::create_dir_all(&extract_root)
         .map_err(|err| format!("failed to create '{}': {err}", extract_root.display()))?;
-    let tar_status = Command::new("tar")
-        .arg("-xzf")
-        .arg(&tarball_path)
-        .arg("-C")
-        .arg(&extract_root)
-        .status()
-        .map_err(|err| format!("failed to run `tar -xzf`: {err}"))?;
-    if !tar_status.success() {
-        return Err(format!("`tar -xzf` failed with status {tar_status}"));
-    }
+    extract_tar_gz_safely(&tarball_path, &extract_root)?;
 
-    let extracted_src = extract_root.join(format!("libarchive-{LIBARCHIVE_VERSION}"));
-    if !extracted_src.join("CMakeLists.txt").is_file() {
+    let extracted_src = extract_root.join(spec.extracted_dir_name);
+    if !(spec.is_valid_tree)(&extracted_src) {
         return Err(format!(
-            "extracted archive is missing expected '{}'",
-            extracted_src.join("CMakeLists.txt").display()
+            "extracted archive is missing expected {} tree at '{}'",
+            spec.name,
+            extracted_src.display()
         ));
     }
 
@@ -1191,13 +1281,118 @@ pub fn fetch_libarchive(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
     }
     fs::rename(&extracted_src, &target_dir).map_err(|err| {
         format!(
-            "failed to move extracted libarchive from '{}' to '{}': {err}",
+            "failed to move extracted {} from '{}' to '{}': {err}",
+            spec.name,
             extracted_src.display(),
             target_dir.display()
         )
     })?;
 
     Ok(target_dir)
+}
+
+fn extract_tar_gz_safely(tarball_path: &Path, extract_root: &Path) -> Result<(), String> {
+    let file = File::open(tarball_path)
+        .map_err(|err| format!("failed to open '{}': {err}", tarball_path.display()))?;
+    let gz = GzDecoder::new(file);
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|err| format!("failed to read tar '{}': {err}", tarball_path.display()))?;
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|err| {
+            format!(
+                "failed reading tar entry in '{}': {err}",
+                tarball_path.display()
+            )
+        })?;
+        let entry_type = entry.header().entry_type();
+        if matches!(
+            entry_type,
+            tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
+        ) {
+            continue;
+        }
+        let raw_path = {
+            let raw_bytes = entry.path_bytes();
+            std::str::from_utf8(raw_bytes.as_ref())
+                .map_err(|_| format!("non-UTF-8 tar entry path in '{}'", tarball_path.display()))?
+                .to_owned()
+        };
+        onnxruntime::validate_archive_entry_path(&raw_path)?;
+
+        let unpacked = entry.unpack_in(extract_root).map_err(|err| {
+            format!(
+                "failed to unpack tar entry '{raw_path}' from '{}': {err}",
+                tarball_path.display()
+            )
+        })?;
+        if !unpacked {
+            return Err(format!(
+                "rejected unsafe tar entry or link '{raw_path}' in '{}'",
+                tarball_path.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Downloads (if absent), SHA-256 verifies, and extracts pinned BSD-2 `libarchive` 3.8.1 sources
+/// into `dest_dir` (or the default cache directory when `None`). Idempotent.
+pub fn fetch_libarchive(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let target_dir = match dest_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => default_libarchive_cache_dir()?,
+    };
+    let tarball_name = format!("libarchive-{LIBARCHIVE_VERSION}.tar.gz");
+    let extracted_name = format!("libarchive-{LIBARCHIVE_VERSION}");
+    fetch_tar_gz_source_tree(
+        target_dir,
+        &TarGzSourceSpec {
+            name: "libarchive",
+            url: LIBARCHIVE_TARBALL_URL,
+            tarball_filename: &tarball_name,
+            extracted_dir_name: &extracted_name,
+            expected_sha256: LIBARCHIVE_TARBALL_SHA256,
+            expected_size_bytes: None,
+            reuse_sibling_tarball: false,
+            staging_prefix: ".libarchive-fetch-",
+            is_valid_tree: |dir| {
+                dir.join("CMakeLists.txt").is_file() && dir.join("libarchive").is_dir()
+            },
+        },
+    )
+}
+
+/// Downloads (if absent), SHA-256 + byte-size verifies, and extracts pinned BSD-3
+/// `VectorCamp/vectorscan` 5.4.14 sources into `dest_dir` (or the default cache directory when
+/// `None`). Reuses a sibling `vectorscan-5.4.14.tar.gz` cache tarball without network if present.
+/// Idempotent.
+pub fn fetch_vectorscan(dest_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let target_dir = match dest_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => default_vectorscan_cache_dir()?,
+    };
+    let tarball_name = format!("vectorscan-{VECTORSCAN_VERSION}.tar.gz");
+    let extracted_name = format!("vectorscan-vectorscan-{VECTORSCAN_VERSION}");
+    fetch_tar_gz_source_tree(
+        target_dir,
+        &TarGzSourceSpec {
+            name: "vectorscan",
+            url: VECTORSCAN_URL,
+            tarball_filename: &tarball_name,
+            extracted_dir_name: &extracted_name,
+            expected_sha256: VECTORSCAN_SHA256,
+            expected_size_bytes: Some(VECTORSCAN_SIZE_BYTES),
+            reuse_sibling_tarball: true,
+            staging_prefix: ".vectorscan-fetch-",
+            is_valid_tree: |dir| {
+                dir.join("CMakeLists.txt").is_file() && dir.join("src").join("hs.h").is_file()
+            },
+        },
+    )
 }
 
 pub(crate) fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
@@ -1340,12 +1535,14 @@ requires_random_access = true
                     plugin_dir: ws.join("plugins/extractors/ads-extractor-wasm-example"),
                     artifact_path: Some(fake_wasm),
                     target_triple: Some(String::from(WASM_WIT_TARGET_TRIPLE)),
+                    registry_target_triple: None,
                     extra_companions: Vec::new(),
                 },
                 ModulePackageInput {
                     plugin_dir: mod_b_dir,
                     artifact_path: Some(fake_so),
                     target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                    registry_target_triple: None,
                     extra_companions: vec![CompanionSpec {
                         source_path: fake_pdfium,
                         install_relpath: String::from("libpdfium.so"),
@@ -1415,6 +1612,7 @@ requires_random_access = true
                 plugin_dir: ws.join("plugins/extractors/ads-extractor-wasm-example"),
                 artifact_path: None,
                 target_triple: None,
+                registry_target_triple: None,
                 extra_companions: Vec::new(),
             }],
             signing_key_bytes: keypair.signing_key_bytes,
@@ -1549,6 +1747,7 @@ requires_random_access = false
                     plugin_dir: mod_dir.clone(),
                     artifact_path: Some(bad_artifact),
                     target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                    registry_target_triple: None,
                     extra_companions: Vec::new(),
                 }],
                 signing_key_bytes: keypair.signing_key_bytes,
@@ -1582,6 +1781,7 @@ requires_random_access = false
                 plugin_dir: mod_dir,
                 artifact_path: Some(primary),
                 target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                registry_target_triple: None,
                 extra_companions: vec![CompanionSpec {
                     source_path: extra,
                     install_relpath: String::from("libads_test.so"),
@@ -1620,6 +1820,7 @@ requires_random_access = false
                 plugin_dir: mod_dir.clone(),
                 artifact_path: Some(primary.clone()),
                 target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                registry_target_triple: None,
                 extra_companions: vec![CompanionSpec {
                     source_path: extra_a.clone(),
                     install_relpath: String::from("locales"),
@@ -1643,6 +1844,7 @@ requires_random_access = false
                 plugin_dir: mod_dir,
                 artifact_path: Some(primary),
                 target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                registry_target_triple: None,
                 extra_companions: vec![
                     CompanionSpec {
                         source_path: extra_a,
@@ -1796,6 +1998,7 @@ requires_random_access = false
                 plugin_dir: expected_dir,
                 artifact_path: Some(fake_so),
                 target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                registry_target_triple: None,
                 extra_companions: vec![
                     CompanionSpec {
                         source_path: fake_ort,
@@ -1845,6 +2048,244 @@ requires_random_access = false
             assert!(
                 installed_dir.join(rel).is_file(),
                 "missing installed file '{rel}'"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_target_triple_overrides_index_target_triple() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mod_dir = tmp.path().join("mod");
+        write_synthetic_plugin_dir(&mod_dir);
+
+        let primary = tmp.path().join("ads_extractor_test_mod.dll");
+        fs::write(&primary, b"PE-FAKE-DLL").expect("write primary");
+
+        let keypair = generate_keypair().expect("keygen");
+        let bundle_path = tmp.path().join("override-target.adsbundle");
+        let report = build_and_sign_bundle(&BundleBuildOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            output_path: bundle_path.clone(),
+            release: false,
+            modules: vec![ModulePackageInput {
+                plugin_dir: mod_dir,
+                artifact_path: Some(primary),
+                target_triple: Some(String::from("x86_64-pc-windows-gnullvm")),
+                registry_target_triple: Some(String::from("x86_64-pc-windows-msvc")),
+                extra_companions: Vec::new(),
+            }],
+            signing_key_bytes: keypair.signing_key_bytes,
+            generated_at: Some(String::from("2026-01-01T00:00:00Z")),
+            validate_wasm: false,
+        })
+        .expect("build bundle with registry_target_triple");
+
+        let mut trust_store = RegistryTrustStore::empty();
+        trust_store
+            .add_official_pubkey(&report.verifying_key_bytes)
+            .expect("trust key");
+        let verified = verify_adsbundle_file_streaming(
+            &bundle_path,
+            tmp.path().join("flat"),
+            &trust_store,
+            &BundleStreamLimits::default(),
+        )
+        .expect("verify bundle");
+        assert_eq!(verified.index.modules.len(), 1);
+        assert_eq!(
+            verified.index.modules[0].target_triple,
+            "x86_64-pc-windows-msvc"
+        );
+
+        let err = build_and_sign_bundle(&BundleBuildOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            output_path: tmp.path().join("empty-target.adsbundle"),
+            release: false,
+            modules: vec![ModulePackageInput {
+                plugin_dir: tmp.path().join("mod"),
+                artifact_path: Some(tmp.path().join("ads_extractor_test_mod.dll")),
+                target_triple: Some(String::from("x86_64-pc-windows-gnullvm")),
+                registry_target_triple: Some(String::from("   ")),
+                extra_companions: Vec::new(),
+            }],
+            signing_key_bytes: keypair.signing_key_bytes,
+            generated_at: Some(String::from("2026-01-01T00:00:00Z")),
+            validate_wasm: false,
+        })
+        .expect_err("empty registry_target_triple must be rejected");
+        assert!(
+            err.contains("registry_target_triple"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn vectorscan_cache_dir_sha256_size_and_idempotency_work() {
+        assert_eq!(
+            default_vectorscan_cache_dir_from(Some("/xdg/cache"), Some("/home/u"), None, false),
+            Some(PathBuf::from(
+                "/xdg/cache/angryscan-vectorscan/vectorscan-5.4.14"
+            ))
+        );
+        assert_eq!(
+            default_vectorscan_cache_dir_from(None, Some("/home/u"), None, false),
+            Some(PathBuf::from(
+                "/home/u/.cache/angryscan-vectorscan/vectorscan-5.4.14"
+            ))
+        );
+        assert_eq!(
+            default_vectorscan_cache_dir_from(None, None, Some("C:\\Local"), true),
+            Some(PathBuf::from(
+                "C:\\Local/angryscan-vectorscan/vectorscan-5.4.14"
+            ))
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("sample.tar.gz");
+        fs::write(&file, b"hello").expect("write");
+        let expected_sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(verify_file_size_and_sha256(&file, 5, expected_sha).is_ok());
+        assert!(
+            verify_file_size_and_sha256(&file, 6, expected_sha)
+                .expect_err("wrong size must fail")
+                .contains("byte size mismatch")
+        );
+        assert!(
+            verify_file_size_and_sha256(&file, 5, "0000")
+                .expect_err("wrong sha must fail")
+                .contains("SHA-256 mismatch")
+        );
+
+        // Idempotent fetch returns immediately when CMakeLists.txt + src/hs.h already exist.
+        let cached = tmp.path().join("vectorscan-5.4.14");
+        fs::create_dir_all(cached.join("src")).expect("mkdir");
+        fs::write(cached.join("CMakeLists.txt"), b"# cached\n").expect("write");
+        fs::write(cached.join("src/hs.h"), b"/* hs.h */\n").expect("write");
+        assert_eq!(fetch_vectorscan(Some(&cached)).expect("idempotent"), cached);
+
+        // Tampered cached tarball next to target_dir must fail verification without network.
+        let fresh_parent = tmp.path().join("fresh");
+        fs::create_dir_all(&fresh_parent).expect("mkdir");
+        fs::write(
+            fresh_parent.join(format!("vectorscan-{VECTORSCAN_VERSION}.tar.gz")),
+            b"corrupt",
+        )
+        .expect("write corrupt tarball");
+        let err = fetch_vectorscan(Some(&fresh_parent.join("vectorscan-5.4.14")))
+            .expect_err("corrupt cached tarball must fail");
+        assert!(err.contains("byte size mismatch"), "unexpected err: {err}");
+
+        // Refuses non-empty unrelated directory.
+        let unrelated = tmp.path().join("unrelated");
+        fs::create_dir_all(&unrelated).expect("mkdir");
+        fs::write(unrelated.join("keep.txt"), b"keep").expect("write");
+        let err =
+            fetch_vectorscan(Some(&unrelated)).expect_err("non-empty unrelated dir must fail");
+        assert!(err.contains("not empty"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn extract_tar_gz_safely_unpacks_nested_tree_and_skips_pax_global_header() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let tarball = tmp.path().join("tree.tar.gz");
+        {
+            let file = File::create(&tarball).expect("create tarball");
+            let enc = GzEncoder::new(file, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+
+            // Simulate GitHub `git archive` pax_global_header entry.
+            let pax_payload = b"52 comment=deadbeef0123456789abcdef0123456789abcdef01\n";
+            let mut pax_header = tar::Header::new_gnu();
+            pax_header.set_entry_type(tar::EntryType::XGlobalHeader);
+            pax_header.set_mode(0o644);
+            pax_header.set_size(pax_payload.len() as u64);
+            pax_header.set_cksum();
+            builder
+                .append_data(&mut pax_header, "pax_global_header", &pax_payload[..])
+                .expect("append pax global header");
+
+            let mut dir_header = tar::Header::new_gnu();
+            dir_header.set_entry_type(tar::EntryType::Directory);
+            dir_header.set_mode(0o755);
+            dir_header.set_size(0);
+            dir_header.set_cksum();
+            builder
+                .append_data(&mut dir_header, "pkg-1.0/src/", std::io::empty())
+                .expect("append dir");
+
+            let payload = b"/* hs.h */\n";
+            let mut file_header = tar::Header::new_gnu();
+            file_header.set_entry_type(tar::EntryType::Regular);
+            file_header.set_mode(0o644);
+            file_header.set_size(payload.len() as u64);
+            file_header.set_cksum();
+            builder
+                .append_data(&mut file_header, "pkg-1.0/src/hs.h", &payload[..])
+                .expect("append file");
+
+            let enc = builder.into_inner().expect("finish tar");
+            enc.finish().expect("finish gzip");
+        }
+
+        let extract_root = tmp.path().join("extract");
+        fs::create_dir_all(&extract_root).expect("mkdir extract");
+        extract_tar_gz_safely(&tarball, &extract_root).expect("extract tar.gz");
+
+        let extracted_file = extract_root.join("pkg-1.0/src/hs.h");
+        assert!(extracted_file.is_file(), "expected extracted file");
+        assert_eq!(fs::read(&extracted_file).expect("read"), b"/* hs.h */\n");
+        assert!(
+            !extract_root.join("pax_global_header").exists(),
+            "PAX global header must not be materialized on disk"
+        );
+    }
+
+    #[test]
+    fn extract_tar_gz_safely_rejects_path_traversal_and_absolute_entries() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        for (label, raw_name) in [
+            ("parent_dir", b"../escape.txt".as_slice()),
+            ("absolute_path", b"/escape.txt".as_slice()),
+            ("windows_drive", b"C:escape.txt".as_slice()),
+        ] {
+            let tmp = TempDir::new().expect("tempdir");
+            let tarball = tmp.path().join(format!("{label}.tar.gz"));
+            {
+                let file = File::create(&tarball).expect("create tarball");
+                let enc = GzEncoder::new(file, Compression::fast());
+                let mut builder = tar::Builder::new(enc);
+
+                let payload = b"evil";
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(0o644);
+                header.set_size(payload.len() as u64);
+                header.as_gnu_mut().expect("gnu").name[..raw_name.len()].copy_from_slice(raw_name);
+                header.set_cksum();
+                builder
+                    .append(&header, &payload[..])
+                    .expect("append malicious entry");
+
+                let enc = builder.into_inner().expect("finish tar");
+                enc.finish().expect("finish gzip");
+            }
+
+            let extract_root = tmp.path().join("extract");
+            fs::create_dir_all(&extract_root).expect("mkdir extract");
+            let err = extract_tar_gz_safely(&tarball, &extract_root)
+                .expect_err(&format!("{label} must be rejected"));
+            assert!(
+                err.contains("traversal") || err.contains("unsafe"),
+                "unexpected error for {label}: {err}"
+            );
+            assert!(
+                !tmp.path().join("escape.txt").exists(),
+                "file must not be created outside extract_root for {label}"
             );
         }
     }
