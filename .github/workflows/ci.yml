@@ -8,12 +8,17 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # Pinned feat/m3b-vectorscan-engine commit (C-ABI v1.3 + PluginEngineAdapter);
+  # switch back to main after angryscan PR #13 merges.
+  ANGRYSCAN_REF: "b77a51c9eb6a1b900cbc8c83cd8f71b3f7b4d189"
   PDFIUM_TAG: "chromium/8206"
   PDFIUM_LINUX_X64_URL: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-linux-x64.tgz"
   PDFIUM_LINUX_X64_SHA256: "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89"
   LIBARCHIVE_VERSION: "3.8.1"
   LIBARCHIVE_TARBALL_URL: "https://github.com/libarchive/libarchive/releases/download/v3.8.1/libarchive-3.8.1.tar.gz"
   LIBARCHIVE_TARBALL_SHA256: "bde832a5e3344dc723cfe9cc37f8e54bde04565bfe6f136bc1bd31ab352e9fab"
+  VECTORSCAN_VERSION: "5.4.14"
+  VECTORSCAN_TARBALL_SHA256: "8a035e5a7e769f3793d50645a17042bcd601a2f9835b32c535eae7b1a9b9f0e0"
 
 jobs:
   license-and-rust:
@@ -32,7 +37,16 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: angryscan/angryscan
+          ref: ${{ env.ANGRYSCAN_REF }}
           path: angryscan
+
+      - name: Install Vectorscan build dependencies (ragel, Boost headers)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ragel libboost-dev
+          ragel --version
 
       - name: Setup Rust toolchain (stable + wasm32-unknown-unknown)
         uses: dtolnay/rust-toolchain@stable
@@ -81,6 +95,24 @@ jobs:
           fi
           echo "ADS_LIBARCHIVE_SRC_DIR=$LIBARCHIVE_SRC" >> "$GITHUB_ENV"
 
+      - name: Cache pinned BSD-3 Vectorscan source
+        id: cache-vectorscan
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/angryscan-vectorscan/vectorscan-${{ env.VECTORSCAN_VERSION }}
+          key: vectorscan-${{ env.VECTORSCAN_VERSION }}-${{ env.VECTORSCAN_TARBALL_SHA256 }}
+
+      - name: Fetch pinned BSD-3 Vectorscan source (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VS_SRC="$(cargo run -p xtask -- fetch-vectorscan | sed -n 's/^vectorscan_src_dir=//p' | tr -d '\r')"
+          if [[ -z "$VS_SRC" || ! -f "$VS_SRC/CMakeLists.txt" ]]; then
+            echo "::error::fetch-vectorscan did not return a valid Vectorscan source directory: '$VS_SRC'"
+            exit 1
+          fi
+          echo "ADS_VECTORSCAN_SRC_DIR=$VS_SRC" >> "$GITHUB_ENV"
+
       - name: Check licenses and bans
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -102,16 +134,14 @@ jobs:
           set -euo pipefail
           cargo build --workspace --lib
 
-      - name: Audit dynamic dependencies (ldd / otool)
+      - name: Audit dynamic dependencies (per-plugin ldd allowlist)
         shell: bash
         run: |
           set -euo pipefail
           FORBIDDEN_PATTERN='liblzo2|libnettle|nettle|libacl|libunrar'
-          if [[ "${RUNNER_OS:-Linux}" == "macOS" ]]; then
-            LIB_EXT="dylib"
-          else
-            LIB_EXT="so"
-          fi
+          LINUX_OS_BASELINE_RE='^(linux-vdso(\.so(\.[0-9]+)*)?|ld-linux[^[:space:]]*|libc\.so(\.[0-9]+)*|libm\.so(\.[0-9]+)*|libpthread\.so(\.[0-9]+)*|libdl\.so(\.[0-9]+)*|librt\.so(\.[0-9]+)*|libstdc\+\+\.so(\.[0-9]+)*|libgcc_s\.so(\.[0-9]+)*)$'
+          LINUX_CODEC_RE='^(libz|libbz2|liblzma|libzstd|liblz4)\.so(\.[0-9]+)*$'
+          LINUX_SYS_PATH_RE='^(/lib/|/lib64/|/usr/lib/|/usr/lib64/)'
           AUDITED=0
           while IFS= read -r -d '' manifest; do
             if ! grep -Eq '^[[:space:]]*abi[[:space:]]*=[[:space:]]*"native-c-abi"' "$manifest"; then
@@ -138,7 +168,7 @@ jobs:
               exit 1
             fi
             CRATE_STEM="${PKG_NAME//-/_}"
-            EXPECTED_LIB="lib${CRATE_STEM}.${LIB_EXT}"
+            EXPECTED_LIB="lib${CRATE_STEM}.so"
             MATCHED_FOR_PLUGIN=0
             for PROFILE_DIR in target/debug target/release; do
               LIB_PATH="$PROFILE_DIR/$EXPECTED_LIB"
@@ -146,16 +176,55 @@ jobs:
                 MATCHED_FOR_PLUGIN=$((MATCHED_FOR_PLUGIN + 1))
                 AUDITED=$((AUDITED + 1))
                 echo "Auditing $LIB_PATH (for $PKG_NAME)"
-                if [[ "${RUNNER_OS:-Linux}" == "macOS" ]]; then
-                  DEPS="$(otool -L "$LIB_PATH")"
-                else
-                  DEPS="$(ldd "$LIB_PATH")"
-                fi
+                DEPS="$(ldd "$LIB_PATH")"
                 echo "$DEPS"
-                if echo "$DEPS" | grep -Eiq "$FORBIDDEN_PATTERN"; then
-                  echo "::error::Forbidden GPL/LGPL/non-OSI dynamic dependency detected in $LIB_PATH"
+                if [[ -z "${DEPS//[[:space:]]/}" ]]; then
+                  echo "::error::Empty ldd output for $LIB_PATH"
                   exit 1
                 fi
+
+                case "$PKG_NAME" in
+                  ads-engine-vectorscan|ads-extractor-libarchive)
+                    if [[ "$PKG_NAME" == "ads-engine-vectorscan" ]]; then
+                      if grep -Eiq 'not found|libhs|/usr/local' <<< "$DEPS"; then
+                        echo "::error::Unresolved or forbidden dependency (not found / libhs / /usr/local) in $LIB_PATH"
+                        exit 1
+                      fi
+                    else
+                      if grep -Eiq "not found|$FORBIDDEN_PATTERN" <<< "$DEPS"; then
+                        echo "::error::Unresolved or forbidden dynamic dependency in $LIB_PATH"
+                        exit 1
+                      fi
+                    fi
+                    while IFS= read -r line; do
+                      [[ -z "${line// }" ]] && continue
+                      read -r tok1 tok2 tok3 _ <<< "$line"
+                      base="${tok1##*/}"
+                      if ! [[ "$base" =~ $LINUX_OS_BASELINE_RE ]]; then
+                        if [[ "$PKG_NAME" != "ads-extractor-libarchive" ]] || ! [[ "$base" =~ $LINUX_CODEC_RE ]]; then
+                          echo "::error::Disallowed dynamic dependency '$line' in $LIB_PATH (for $PKG_NAME)"
+                          exit 1
+                        fi
+                      fi
+                      resolved=""
+                      if [[ "$tok2" == "=>" ]]; then
+                        resolved="$tok3"
+                      elif [[ "$tok1" == /* ]]; then
+                        resolved="$tok1"
+                      fi
+                      if [[ -n "$resolved" ]] && ! [[ "$resolved" =~ $LINUX_SYS_PATH_RE ]]; then
+                        echo "::error::Non-system library path '$resolved' in $LIB_PATH (for $PKG_NAME)"
+                        exit 1
+                      fi
+                    done <<< "$DEPS"
+                    ;;
+                  *)
+                    if grep -Eiq "$FORBIDDEN_PATTERN" <<< "$DEPS"; then
+                      echo "::error::Forbidden GPL/LGPL/non-OSI dynamic dependency detected in $LIB_PATH"
+                      exit 1
+                    fi
+                    ;;
+                esac
               fi
             done
             if [[ "$MATCHED_FOR_PLUGIN" -eq 0 ]]; then
@@ -164,3 +233,445 @@ jobs:
             fi
           done < <(find plugins -type f -name 'manifest.toml' -print0 2>/dev/null || true)
           echo "Dynamic link audit passed ($AUDITED native plugin libraries checked)."
+
+      - name: Package and self-verify ads-engine-vectorscan .adsbundle (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run -p xtask -- bundle \
+            --plugin ads-engine-vectorscan \
+            -o "$RUNNER_TEMP/ads-engine-vectorscan-linux.adsbundle" \
+            --generate-key-out "$RUNNER_TEMP/keys" \
+            --verify
+
+  macos-engine-plugin:
+    name: macOS Engine Plugin (aarch64-apple-darwin)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: angryscan-plugins
+    steps:
+      - name: Checkout angryscan-plugins
+        uses: actions/checkout@v7
+        with:
+          path: angryscan-plugins
+
+      - name: Checkout sibling angryscan core
+        uses: actions/checkout@v7
+        with:
+          repository: angryscan/angryscan
+          ref: ${{ env.ANGRYSCAN_REF }}
+          path: angryscan
+
+      - name: Setup Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: angryscan-plugins
+
+      - name: Install Vectorscan build dependencies (ragel, boost)
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ragel boost
+          ragel --version
+
+      - name: Cache pinned BSD-3 Vectorscan source
+        id: cache-vectorscan
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/angryscan-vectorscan/vectorscan-${{ env.VECTORSCAN_VERSION }}
+          key: vectorscan-${{ env.VECTORSCAN_VERSION }}-${{ env.VECTORSCAN_TARBALL_SHA256 }}
+
+      - name: Fetch pinned BSD-3 Vectorscan source (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VS_SRC="$(cargo run -p xtask -- fetch-vectorscan | sed -n 's/^vectorscan_src_dir=//p' | tr -d '\r')"
+          if [[ -z "$VS_SRC" || ! -f "$VS_SRC/CMakeLists.txt" ]]; then
+            echo "::error::fetch-vectorscan did not return a valid Vectorscan source directory: '$VS_SRC'"
+            exit 1
+          fi
+          echo "ADS_VECTORSCAN_SRC_DIR=$VS_SRC" >> "$GITHUB_ENV"
+
+      - name: Test and build ads-engine-vectorscan (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p ads-engine-vectorscan
+          cargo build --lib -p ads-engine-vectorscan
+          cargo build --release --lib -p ads-engine-vectorscan
+
+      - name: Audit dynamic dependencies (per-plugin otool -L allowlist)
+        shell: bash
+        run: |
+          set -euo pipefail
+          FORBIDDEN_PATTERN='liblzo2|libnettle|nettle|libacl|libunrar'
+          MACOS_OS_ALLOW_RE='^(/usr/lib/|/System/Library/Frameworks/)'
+          MACOS_CODEC_RE='(^|/)(libz|libbz2|liblzma|libzstd|liblz4)(\.[0-9]+)*\.dylib$'
+          AUDITED=0
+
+          for LIB_PATH in target/debug/libads_engine_vectorscan.dylib target/release/libads_engine_vectorscan.dylib; do
+            if [[ ! -f "$LIB_PATH" ]]; then
+              echo "::error::Expected macOS dylib not found: $LIB_PATH"
+              exit 1
+            fi
+            AUDITED=$((AUDITED + 1))
+            echo "Auditing $LIB_PATH (for ads-engine-vectorscan)"
+            OWN_ID="$(otool -D "$LIB_PATH" | tail -n +2 | awk '{print $1}')"
+            DEPS="$(otool -L "$LIB_PATH" | tail -n +2)"
+            echo "$DEPS"
+            while IFS= read -r line; do
+              [[ -z "${line// }" ]] && continue
+              dep_path="$(printf '%s\n' "$line" | awk '{print $1}')"
+              if [[ -n "$OWN_ID" && "$dep_path" == "$OWN_ID" ]]; then
+                continue
+              fi
+              if grep -Eiq '/opt/homebrew|/usr/local|libhs|^@rpath|^@loader_path' <<< "$dep_path"; then
+                echo "::error::Forbidden macOS dependency '$dep_path' in $LIB_PATH"
+                exit 1
+              fi
+              if ! [[ "$dep_path" =~ $MACOS_OS_ALLOW_RE ]]; then
+                echo "::error::Disallowed macOS dependency '$dep_path' in $LIB_PATH (ads-engine-vectorscan permits /usr/lib/ and /System/Library/Frameworks/ only)"
+                exit 1
+              fi
+            done <<< "$DEPS"
+          done
+
+          for LIB_PATH in target/debug/libads_extractor_libarchive.dylib target/release/libads_extractor_libarchive.dylib; do
+            if [[ -f "$LIB_PATH" ]]; then
+              AUDITED=$((AUDITED + 1))
+              echo "Auditing $LIB_PATH (for ads-extractor-libarchive)"
+              OWN_ID="$(otool -D "$LIB_PATH" | tail -n +2 | awk '{print $1}')"
+              DEPS="$(otool -L "$LIB_PATH" | tail -n +2)"
+              echo "$DEPS"
+              if grep -Eiq "$FORBIDDEN_PATTERN" <<< "$DEPS"; then
+                echo "::error::Forbidden GPL/LGPL/non-OSI dependency detected in $LIB_PATH"
+                exit 1
+              fi
+              while IFS= read -r line; do
+                [[ -z "${line// }" ]] && continue
+                dep_path="$(printf '%s\n' "$line" | awk '{print $1}')"
+                if [[ -n "$OWN_ID" && "$dep_path" == "$OWN_ID" ]]; then
+                  continue
+                fi
+                if ! [[ "$dep_path" =~ $MACOS_OS_ALLOW_RE ]] && ! [[ "$dep_path" =~ $MACOS_CODEC_RE ]]; then
+                  echo "::error::Disallowed macOS dependency '$dep_path' in $LIB_PATH (ads-extractor-libarchive permits OS baseline + permissive codecs only)"
+                  exit 1
+                fi
+              done <<< "$DEPS"
+            fi
+          done
+
+          echo "macOS otool -L allowlist audit passed ($AUDITED dylibs checked)."
+
+      - name: Package and self-verify ads-engine-vectorscan .adsbundle (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run -p xtask -- bundle \
+            --plugin ads-engine-vectorscan \
+            --release \
+            -o "$RUNNER_TEMP/ads-engine-vectorscan-macos.adsbundle" \
+            --generate-key-out "$RUNNER_TEMP/keys" \
+            --verify
+
+  windows-engine-plugin:
+    name: Windows Engine Plugin (MSYS2 CLANG64 -> MSVC Host Smoke)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: angryscan-plugins
+    steps:
+      - name: Checkout angryscan-plugins
+        uses: actions/checkout@v7
+        with:
+          path: angryscan-plugins
+
+      - name: Checkout sibling angryscan core
+        uses: actions/checkout@v7
+        with:
+          repository: angryscan/angryscan
+          ref: ${{ env.ANGRYSCAN_REF }}
+          path: angryscan
+
+      - name: Setup MSYS2 CLANG64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-llvm
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-boost
+            mingw-w64-clang-x86_64-ragel
+
+      - name: Setup Rust toolchain (stable + gnullvm & msvc targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnullvm,x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: angryscan-plugins
+
+      - name: Cache pinned BSD-3 Vectorscan source
+        id: cache-vectorscan
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/angryscan-vectorscan/vectorscan-${{ env.VECTORSCAN_VERSION }}
+          key: vectorscan-${{ env.VECTORSCAN_VERSION }}-${{ env.VECTORSCAN_TARBALL_SHA256 }}
+
+      - name: Fetch pinned BSD-3 Vectorscan source (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VS_SRC="$(cargo run -p xtask -- fetch-vectorscan | sed -n 's/^vectorscan_src_dir=//p' | tr -d '\r')"
+          if [[ -z "$VS_SRC" || ! -f "$VS_SRC/CMakeLists.txt" ]]; then
+            echo "::error::fetch-vectorscan did not return a valid Vectorscan source directory: '$VS_SRC'"
+            exit 1
+          fi
+          echo "ADS_VECTORSCAN_SRC_DIR=$VS_SRC" >> "$GITHUB_ENV"
+
+      - name: Build ads-engine-vectorscan DLL (MSYS2 CLANG64 -> x86_64-pc-windows-gnullvm)
+        shell: msys2 {0}
+        env:
+          CMAKE_GENERATOR: Ninja
+          CC: clang
+          CXX: clang++
+          AR: llvm-ar
+          RANLIB: llvm-ranlib
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER: clang
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$(cygpath -u "$USERPROFILE")/.cargo/bin"
+          cargo build --release --lib -p ads-engine-vectorscan --target x86_64-pc-windows-gnullvm
+          test -f target/x86_64-pc-windows-gnullvm/release/ads_engine_vectorscan.dll
+
+      - name: Audit Windows DLL imports & verify strict -mssse3 baseline (llvm-objdump)
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          DLL_PATH="target/x86_64-pc-windows-gnullvm/release/ads_engine_vectorscan.dll"
+          test -f "$DLL_PATH"
+
+          echo "=== PE Import Table (llvm-objdump -p) ==="
+          IMPORTS="$(llvm-objdump -p "$DLL_PATH" | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p' | tr -d '\r')"
+          echo "$IMPORTS"
+          if [[ -z "$IMPORTS" ]]; then
+            echo "::error::No DLL imports extracted from $DLL_PATH"
+            exit 1
+          fi
+
+          WIN_ALLOW_RE='^(kernel32\.dll|ucrtbase\.dll|api-ms-win-crt-[^[:space:]]+\.dll|api-ms-win-core-[^[:space:]]+\.dll|ntdll\.dll|advapi32\.dll|bcrypt\.dll|bcryptprimitives\.dll|ws2_32\.dll)$'
+          WIN_FORBIDDEN_RE='libc\+\+|libunwind|libstdc\+\+|libgcc_s|libwinpthread|libhs'
+          COUNT=0
+          while IFS= read -r dll; do
+            [[ -z "${dll// }" ]] && continue
+            COUNT=$((COUNT + 1))
+            lower_dll="${dll,,}"
+            if [[ "$lower_dll" =~ $WIN_FORBIDDEN_RE ]]; then
+              echo "::error::Forbidden MinGW/C++/Vectorscan DLL import '$dll' in $DLL_PATH"
+              exit 1
+            fi
+            if ! [[ "$lower_dll" =~ $WIN_ALLOW_RE ]]; then
+              echo "::error::Disallowed Windows DLL import '$dll' in $DLL_PATH (only standard Windows OS/UCRT DLLs allowed)"
+              exit 1
+            fi
+          done <<< "$IMPORTS"
+          echo "Windows PE import audit passed ($COUNT OS/UCRT DLL imports)."
+
+          echo "=== Verifying strict -mssse3 baseline (no AVX2/AVX-512 ymm/zmm registers) ==="
+          DISASM="$(mktemp)"
+          trap 'rm -f "$DISASM"' EXIT
+          llvm-objdump -d "$DLL_PATH" > "$DISASM"
+          if grep -Eiq '\b[yz]mm[0-9]+\b' "$DISASM"; then
+            echo "::error::Unexpected AVX2/AVX-512 (ymm/zmm) instructions found in $DLL_PATH (expected strict -mssse3 baseline)"
+            grep -Eim 20 '\b[yz]mm[0-9]+\b' "$DISASM"
+            exit 1
+          fi
+          echo "Strict -mssse3 baseline check passed (0 ymm/zmm instructions)."
+
+      - name: Package and self-verify ads-engine-vectorscan .adsbundle (Windows MSVC target)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run -p xtask -- bundle \
+            --plugin ads-engine-vectorscan \
+            --artifact-path target/x86_64-pc-windows-gnullvm/release/ads_engine_vectorscan.dll \
+            --registry-target x86_64-pc-windows-msvc \
+            -o "$RUNNER_TEMP/ads-engine-vectorscan-win.adsbundle" \
+            --generate-key-out "$RUNNER_TEMP/keys" \
+            --verify
+
+      - name: MSVC host smoke test (load gnullvm DLL from x86_64-pc-windows-msvc binary)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WS_FWD="${GITHUB_WORKSPACE//\\//}"
+          SMOKE_DIR="${RUNNER_TEMP//\\//}/msvc-host-smoke"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR/src"
+
+          cat > "$SMOKE_DIR/Cargo.toml" <<EOF
+          [package]
+          name = "msvc-host-smoke"
+          version = "0.1.0"
+          edition = "2024"
+
+          [dependencies]
+          ads-plugin = { path = "$WS_FWD/angryscan/crates/ads-plugin" }
+          ads-plugin-runtime = { path = "$WS_FWD/angryscan/crates/ads-plugin-runtime" }
+          ads-detect = { path = "$WS_FWD/angryscan/crates/ads-detect" }
+          ads-mem = { path = "$WS_FWD/angryscan/crates/ads-mem" }
+          ads-pack = { path = "$WS_FWD/angryscan/crates/ads-pack", default-features = false }
+          ads-types = { path = "$WS_FWD/angryscan/crates/ads-types" }
+          EOF
+
+          cat > "$SMOKE_DIR/src/main.rs" <<'EOF'
+          use std::path::PathBuf;
+          use std::sync::Arc;
+
+          use ads_detect::{
+              CandidateBackend, CandidateRule, CandidateSpan, CompiledUserRegex, ScanWindowContext,
+              ScratchBudget, UserRegexRule, UserSigBoundary,
+          };
+          use ads_mem::{MemoryGovernor, MemoryProfile};
+          use ads_pack::MaskConfig;
+          use ads_plugin::NativeTrustOrigin;
+          use ads_plugin::manifest::PluginKind;
+          use ads_plugin_runtime::{NativeEngineRuleStatus, NativeInProcessRuntime, PluginEngineAdapter};
+          use ads_types::Severity;
+
+          fn main() {
+              let args: Vec<String> = std::env::args().collect();
+              assert!(
+                  args.len() == 3,
+                  "usage: {} <library_path> <module_dir>",
+                  args[0]
+              );
+              let lib_path = PathBuf::from(&args[1]);
+              let module_dir = PathBuf::from(&args[2]);
+
+              let governor = Arc::new(MemoryGovernor::new(
+                  MemoryProfile::default(),
+                  128 * 1024 * 1024,
+                  None,
+                  4,
+              ));
+
+              let loaded = Arc::new(
+                  NativeInProcessRuntime::load_from_path(
+                      &lib_path,
+                      &module_dir,
+                      PluginKind::Engine,
+                      b"{}",
+                      Arc::clone(&governor),
+                  )
+                  .expect("load ads_engine_vectorscan.dll from MSVC host"),
+              );
+
+              // 1. Platform ISA probe must succeed on x86_64 host.
+              assert!(
+                  loaded.probe_platform().is_ok(),
+                  "probe_platform() must return Ok(())"
+              );
+
+              // 2. Direct C-ABI batch with a valid rule and an intentionally invalid regex `(unclosed`
+              //    to verify C++ exception unwinding inside hs_compile_multi across the gnullvm-DLL <-> msvc-host boundary.
+              let raw_prog = Arc::new(
+                  loaded
+                      .compile_engine_rules(
+                          br#"{"rules":[
+                              {"pattern":"alpha[0-9]{2}","utf8":false,"want_som":true},
+                              {"pattern":"(unclosed","utf8":false,"want_som":true}
+                          ]}"#,
+                      )
+                      .expect("compile_engine_rules must isolate invalid rule without crashing"),
+              );
+              assert_eq!(
+                  raw_prog.rule_statuses(),
+                  &[
+                      NativeEngineRuleStatus::SomLeftmost,
+                      NativeEngineRuleStatus::Rejected,
+                  ],
+                  "invalid rule must be Rejected while valid rule compiles as SomLeftmost"
+              );
+              let mut raw_scratch = raw_prog.new_scratch().expect("new_scratch");
+              let raw_haystack = b"prefix alpha42 suffix";
+              let raw_matches = raw_scratch
+                  .scan_window(raw_haystack, 1024 * 1024)
+                  .expect("raw scan_window");
+              assert_eq!(raw_matches.len(), 1);
+              assert_eq!(raw_matches[0].rule_index, 0);
+              assert_eq!(
+                  &raw_haystack[raw_matches[0].start as usize..raw_matches[0].end as usize],
+                  b"alpha42"
+              );
+
+              // 3. PluginEngineAdapter (CandidateBackend) compile_with_fallback + scan_window.
+              let adapter = PluginEngineAdapter::new(
+                  Arc::clone(&loaded),
+                  "ads-engine-vectorscan",
+                  "0.1.0",
+                  NativeTrustOrigin::OfficialRelease,
+                  64 * 1024 * 1024,
+              )
+              .expect("create PluginEngineAdapter");
+
+              let valid_rule = CompiledUserRegex::compile(UserRegexRule {
+                  key: String::from("smoke.valid"),
+                  pattern: String::from("alpha[0-9]{2}"),
+                  severity: Severity::Medium,
+                  boundary_mode: UserSigBoundary::Substring,
+                  case_insensitive: false,
+                  mask_default: MaskConfig::default(),
+              })
+              .expect("compile valid rule");
+
+              let compiled = adapter
+                  .compile_with_fallback(&[CandidateRule::UserRegex(&valid_rule)])
+                  .expect("compile_with_fallback");
+              assert!(
+                  compiled.rejected_indices.is_empty(),
+                  "valid rule must not be rejected: {:?}",
+                  compiled.rejected_indices
+              );
+              let program = compiled
+                  .program
+                  .expect("compiled program must be present for valid rule");
+              let mut scratch = program
+                  .new_scratch(ScratchBudget::default())
+                  .expect("adapter new_scratch");
+              let text = "prefix alpha42 suffix";
+              let ctx = ScanWindowContext {
+                  text,
+                  core_range: 0..text.len(),
+                  is_bof: true,
+                  is_eof: true,
+                  is_cell: false,
+              };
+              let mut spans: Vec<CandidateSpan> = Vec::new();
+              program
+                  .scan_window(scratch.as_mut(), &ctx, &mut spans)
+                  .expect("adapter scan_window");
+              assert_eq!(spans.len(), 1);
+              assert_eq!(spans[0].rule_index, 0);
+              assert_eq!(&text[spans[0].start..spans[0].end], "alpha42");
+
+              println!("MSVC host smoke test PASSED!");
+          }
+          EOF
+
+          cargo run \
+            --target x86_64-pc-windows-msvc \
+            --manifest-path "$SMOKE_DIR/Cargo.toml" \
+            -- \
+            "$WS_FWD/angryscan-plugins/target/x86_64-pc-windows-gnullvm/release/ads_engine_vectorscan.dll" \
+            "$WS_FWD/angryscan-plugins/plugins/engines/ads-engine-vectorscan"
