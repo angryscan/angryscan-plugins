@@ -10,7 +10,7 @@ env:
   RUSTFLAGS: "-D warnings"
   # Pinned feat/m3b-vectorscan-engine commit (C-ABI v1.3 + PluginEngineAdapter);
   # switch back to main after angryscan PR #13 merges.
-  ANGRYSCAN_REF: "b77a51c9eb6a1b900cbc8c83cd8f71b3f7b4d189"
+  ANGRYSCAN_REF: "b77a51c9eb6a1b900cbc8c83cd8f71b3f7b4d189a7369b2076bb701158d44b27"
   PDFIUM_TAG: "chromium/8206"
   PDFIUM_LINUX_X64_URL: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-linux-x64.tgz"
   PDFIUM_LINUX_X64_SHA256: "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89"
