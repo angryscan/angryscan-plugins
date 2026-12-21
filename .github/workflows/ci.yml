@@ -323,6 +323,10 @@ jobs:
             OWN_ID="$(otool -D "$LIB_PATH" | tail -n +2 | awk '{print $1}')"
             DEPS="$(otool -L "$LIB_PATH" | tail -n +2)"
             echo "$DEPS"
+            if [[ -z "${DEPS//[[:space:]]/}" ]]; then
+              echo "::error::No dynamic dependencies returned by otool -L for $LIB_PATH"
+              exit 1
+            fi
             while IFS= read -r line; do
               [[ -z "${line// }" ]] && continue
               dep_path="$(printf '%s\n' "$line" | awk '{print $1}')"
@@ -340,6 +344,7 @@ jobs:
             done <<< "$DEPS"
           done
 
+          # Retain per-plugin allowlist check in case ads-extractor-libarchive is also built on macOS.
           for LIB_PATH in target/debug/libads_extractor_libarchive.dylib target/release/libads_extractor_libarchive.dylib; do
             if [[ -f "$LIB_PATH" ]]; then
               AUDITED=$((AUDITED + 1))
@@ -347,6 +352,10 @@ jobs:
               OWN_ID="$(otool -D "$LIB_PATH" | tail -n +2 | awk '{print $1}')"
               DEPS="$(otool -L "$LIB_PATH" | tail -n +2)"
               echo "$DEPS"
+              if [[ -z "${DEPS//[[:space:]]/}" ]]; then
+                echo "::error::No dynamic dependencies returned by otool -L for $LIB_PATH"
+                exit 1
+              fi
               if grep -Eiq "$FORBIDDEN_PATTERN" <<< "$DEPS"; then
                 echo "::error::Forbidden GPL/LGPL/non-OSI dependency detected in $LIB_PATH"
                 exit 1
@@ -454,7 +463,7 @@ jobs:
           cargo build --release --lib -p ads-engine-vectorscan --target x86_64-pc-windows-gnullvm
           test -f target/x86_64-pc-windows-gnullvm/release/ads_engine_vectorscan.dll
 
-      - name: Audit Windows DLL imports & verify strict -mssse3 baseline (llvm-objdump)
+      - name: Audit Windows DLL imports & verify no AVX/AVX2/AVX-512 ymm/zmm instructions (llvm-objdump)
         shell: msys2 {0}
         run: |
           set -euo pipefail
@@ -487,16 +496,16 @@ jobs:
           done <<< "$IMPORTS"
           echo "Windows PE import audit passed ($COUNT OS/UCRT DLL imports)."
 
-          echo "=== Verifying strict -mssse3 baseline (no AVX2/AVX-512 ymm/zmm registers) ==="
+          echo "=== Verifying absence of AVX/AVX2/AVX-512 (ymm/zmm) instructions in -mssse3 build ==="
           DISASM="$(mktemp)"
           trap 'rm -f "$DISASM"' EXIT
           llvm-objdump -d "$DLL_PATH" > "$DISASM"
           if grep -Eiq '\b[yz]mm[0-9]+\b' "$DISASM"; then
-            echo "::error::Unexpected AVX2/AVX-512 (ymm/zmm) instructions found in $DLL_PATH (expected strict -mssse3 baseline)"
+            echo "::error::Unexpected AVX/AVX2/AVX-512 (ymm/zmm) instructions found in $DLL_PATH (-mssse3 build)"
             grep -Eim 20 '\b[yz]mm[0-9]+\b' "$DISASM"
             exit 1
           fi
-          echo "Strict -mssse3 baseline check passed (0 ymm/zmm instructions)."
+          echo "AVX/AVX2/AVX-512 register check passed (0 ymm/zmm instructions in -mssse3 build)."
 
       - name: Package and self-verify ads-engine-vectorscan .adsbundle (Windows MSVC target)
         shell: bash

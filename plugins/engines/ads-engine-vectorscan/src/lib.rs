@@ -45,8 +45,9 @@ pub struct VectorscanEnginePlugin;
 #[derive(Debug)]
 pub struct VectorscanProgram {
     program_id: u64,
-    db: Option<HsDatabase>,
+    // Keep `template_scratch` before `db` so scratch is dropped before the database.
     template_scratch: Option<Mutex<HsScratch>>,
+    db: Option<HsDatabase>,
     database_bytes: u64,
     scratch_bytes: u64,
     rule_statuses: Vec<EngineRuleStatus>,
@@ -409,8 +410,8 @@ fn compile_rule_specs(rules: &[RuleSpec]) -> SdkResult<VectorscanProgram> {
     let Some(db) = db else {
         return Ok(VectorscanProgram {
             program_id,
-            db: None,
             template_scratch: None,
+            db: None,
             database_bytes: 0,
             scratch_bytes: 0,
             rule_statuses: statuses,
@@ -429,8 +430,8 @@ fn compile_rule_specs(rules: &[RuleSpec]) -> SdkResult<VectorscanProgram> {
 
     Ok(VectorscanProgram {
         program_id,
-        db: Some(db),
         template_scratch: Some(Mutex::new(template)),
+        db: Some(db),
         database_bytes,
         scratch_bytes,
         rule_statuses: statuses,

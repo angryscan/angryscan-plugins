@@ -76,6 +76,59 @@ fn ensure_cdylib_built() -> PathBuf {
         .clone()
 }
 
+fn parity_plan_options() -> PlanOptions {
+    PlanOptions {
+        user_regexes: vec![
+            UserRegexRule {
+                key: String::from("user.email"),
+                pattern: String::from(
+                    r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}",
+                ),
+                severity: Severity::Medium,
+                boundary_mode: UserSigBoundary::Substring,
+                case_insensitive: false,
+                mask_default: MaskConfig::default(),
+            },
+            UserRegexRule {
+                key: String::from("user.cyrillic_token"),
+                pattern: String::from(r"паспорт\s{1,4}[0-9]{4}"),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundary::Substring,
+                case_insensitive: false,
+                mask_default: MaskConfig::default(),
+            },
+        ],
+        ..PlanOptions::default()
+    }
+}
+
+fn assert_vectorscan_plan_diagnostics(vs_plan: &DetectionPlan, expected_rules: usize) {
+    assert!(
+        vs_plan.backend_ids().contains(&"vectorscan"),
+        "expected 'vectorscan' in active backend_ids, got: {:?}",
+        vs_plan.backend_ids()
+    );
+
+    let diag = vs_plan.plan_diagnostics(ScratchBudget::default());
+    assert_eq!(
+        diag.estimated_rust_fallback_rules, 0,
+        "expected 0 Rust fallback rules, got diagnostics: {diag:?}"
+    );
+    let active_engines = vs_plan.active_engine_meta();
+    let (_, _, vs_diag) = active_engines
+        .iter()
+        .find(|(id, _, _)| id == "vectorscan")
+        .expect("expected 'vectorscan' in active_engine_meta");
+    assert_eq!(
+        vs_diag.claimed_rule_count, expected_rules,
+        "expected vectorscan to claim all {expected_rules} rules, got: {vs_diag:?}"
+    );
+    assert_eq!(
+        vs_diag.fallback_rule_count, 0,
+        "expected 0 fallback rules for vectorscan, got: {vs_diag:?}"
+    );
+}
+
 #[test]
 fn end_to_end_cdylib_parity_with_pure_rust_and_raii_drop() {
     let cdylib_path = ensure_cdylib_built();
@@ -105,29 +158,7 @@ fn end_to_end_cdylib_parity_with_pure_rust_and_raii_drop() {
     )
     .expect("create PluginEngineAdapter");
 
-    let opts = PlanOptions {
-        user_regexes: vec![
-            UserRegexRule {
-                key: String::from("user.email"),
-                pattern: String::from(
-                    r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}",
-                ),
-                severity: Severity::Medium,
-                boundary_mode: UserSigBoundary::Substring,
-                case_insensitive: false,
-                mask_default: MaskConfig::default(),
-            },
-            UserRegexRule {
-                key: String::from("user.cyrillic_token"),
-                pattern: String::from(r"паспорт\s{1,4}[0-9]{4}"),
-                severity: Severity::High,
-                boundary_mode: UserSigBoundary::Substring,
-                case_insensitive: false,
-                mask_default: MaskConfig::default(),
-            },
-        ],
-        ..PlanOptions::default()
-    };
+    let opts = parity_plan_options();
 
     let enabled = BTreeSet::new();
     let empty_packs: [(PackSourceKind, Arc<Pack>); 0] = [];
@@ -140,11 +171,7 @@ fn end_to_end_cdylib_parity_with_pure_rust_and_raii_drop() {
         DetectionPlan::from_sources_with_backends(empty_packs, &enabled, &opts, &backends)
             .expect("vectorscan-backed plan");
 
-    assert!(
-        vs_plan.backend_ids().contains(&"vectorscan"),
-        "expected 'vectorscan' in active backend_ids, got: {:?}",
-        vs_plan.backend_ids()
-    );
+    assert_vectorscan_plan_diagnostics(&vs_plan, 2);
 
     let sample = "User alice.smith+42@example.co.uk has паспорт 1234 and bob@test.org.";
     let mut rust_scratch =
@@ -177,6 +204,16 @@ fn end_to_end_cdylib_parity_with_pure_rust_and_raii_drop() {
         vs_tuples, rust_tuples,
         "Vectorscan plugin detections must match pure-Rust S1 parity"
     );
+    for expected_key in ["user.email", "user.cyrillic_token"] {
+        assert!(
+            rust_tuples.iter().any(|(k, _, _)| *k == expected_key),
+            "expected '{expected_key}' in rust_tuples, got: {rust_tuples:?}"
+        );
+        assert!(
+            vs_tuples.iter().any(|(k, _, _)| *k == expected_key),
+            "expected '{expected_key}' in vs_tuples, got: {vs_tuples:?}"
+        );
+    }
 
     // Explicitly drop scratches and plans to exercise RAII cleanup of Vectorscan database & scratch.
     drop(vs_scratch);

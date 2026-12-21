@@ -120,9 +120,15 @@ pub fn default_onnxruntime_target_dir(target_triple: &str) -> Result<PathBuf, St
     Ok(default_onnxruntime_cache_root()?.join(target_triple))
 }
 
-fn validate_archive_entry_path(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_archive_entry_path(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
         return Err(format!("unsafe archive entry path '{raw}'"));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!(
+            "unsafe Windows drive prefix in archive entry '{raw}'"
+        ));
     }
     let mut normalized = Vec::new();
     for component in Path::new(raw).components() {

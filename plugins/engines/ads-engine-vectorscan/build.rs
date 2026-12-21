@@ -26,6 +26,8 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let target = env::var("TARGET").expect("TARGET not set");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
     let mut config = cmake::Config::new(&src_dir);
     config
@@ -43,31 +45,7 @@ fn main() {
         .define("BUILD_DOC", "OFF")
         .build_target("hs");
 
-    if target.contains("linux") {
-        config.define("FAT_RUNTIME", "ON");
-    } else if target.contains("apple-darwin") {
-        if target.contains("aarch64") {
-            config
-                .define("FAT_RUNTIME", "OFF")
-                .define("BUILD_NEON", "ON");
-        } else {
-            config.define("FAT_RUNTIME", "ON");
-        }
-    } else if target.contains("windows") && target.contains("gnullvm") {
-        config
-            .define("FAT_RUNTIME", "OFF")
-            .cflag("-mssse3")
-            .cxxflag("-mssse3");
-        if let Ok(generator) = env::var("CMAKE_GENERATOR")
-            && !generator.trim().is_empty()
-        {
-            config.generator(generator.trim());
-        } else if command_exists("ninja") {
-            config.generator("Ninja");
-        }
-    } else {
-        config.define("FAT_RUNTIME", "OFF");
-    }
+    configure_target_cmake(&mut config, &target, &target_os, &target_arch);
 
     let _ = config.build();
 
@@ -103,6 +81,51 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-Bdynamic");
     } else if target.contains("windows") && target.contains("gnu") {
         println!("cargo:rustc-link-lib=stdc++");
+    }
+}
+
+fn configure_target_cmake(
+    config: &mut cmake::Config,
+    target: &str,
+    target_os: &str,
+    target_arch: &str,
+) {
+    if target_os == "linux" || target.contains("linux") {
+        match target_arch {
+            "x86_64" | "x86" => {
+                config.define("FAT_RUNTIME", "ON");
+            }
+            "aarch64" => {
+                config
+                    .define("FAT_RUNTIME", "OFF")
+                    .define("BUILD_NEON", "ON");
+            }
+            _ => {
+                config.define("FAT_RUNTIME", "OFF");
+            }
+        }
+    } else if target.contains("apple-darwin") {
+        if target_arch == "aarch64" || target.contains("aarch64") {
+            config
+                .define("FAT_RUNTIME", "OFF")
+                .define("BUILD_NEON", "ON");
+        } else {
+            config.define("FAT_RUNTIME", "ON");
+        }
+    } else if target.contains("windows") && target.contains("gnullvm") {
+        config
+            .define("FAT_RUNTIME", "OFF")
+            .cflag("-mssse3")
+            .cxxflag("-mssse3");
+        if let Ok(generator) = env::var("CMAKE_GENERATOR")
+            && !generator.trim().is_empty()
+        {
+            config.generator(generator.trim());
+        } else if command_exists("ninja") {
+            config.generator("Ninja");
+        }
+    } else {
+        config.define("FAT_RUNTIME", "OFF");
     }
 }
 

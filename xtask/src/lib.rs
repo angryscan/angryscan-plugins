@@ -28,6 +28,7 @@ use ads_plugin::registry::{
     verify_adsbundle_file_streaming,
 };
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use flate2::read::GzDecoder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -1259,16 +1260,7 @@ fn fetch_tar_gz_source_tree(
     let extract_root = staging.path().join("extract");
     fs::create_dir_all(&extract_root)
         .map_err(|err| format!("failed to create '{}': {err}", extract_root.display()))?;
-    let tar_status = Command::new("tar")
-        .arg("-xzf")
-        .arg(&tarball_path)
-        .arg("-C")
-        .arg(&extract_root)
-        .status()
-        .map_err(|err| format!("failed to run `tar -xzf`: {err}"))?;
-    if !tar_status.success() {
-        return Err(format!("`tar -xzf` failed with status {tar_status}"));
-    }
+    extract_tar_gz_safely(&tarball_path, &extract_root)?;
 
     let extracted_src = extract_root.join(spec.extracted_dir_name);
     if !(spec.is_valid_tree)(&extracted_src) {
@@ -1297,6 +1289,54 @@ fn fetch_tar_gz_source_tree(
     })?;
 
     Ok(target_dir)
+}
+
+fn extract_tar_gz_safely(tarball_path: &Path, extract_root: &Path) -> Result<(), String> {
+    let file = File::open(tarball_path)
+        .map_err(|err| format!("failed to open '{}': {err}", tarball_path.display()))?;
+    let gz = GzDecoder::new(file);
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|err| format!("failed to read tar '{}': {err}", tarball_path.display()))?;
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|err| {
+            format!(
+                "failed reading tar entry in '{}': {err}",
+                tarball_path.display()
+            )
+        })?;
+        let entry_type = entry.header().entry_type();
+        if matches!(
+            entry_type,
+            tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
+        ) {
+            continue;
+        }
+        let raw_path = {
+            let raw_bytes = entry.path_bytes();
+            std::str::from_utf8(raw_bytes.as_ref())
+                .map_err(|_| format!("non-UTF-8 tar entry path in '{}'", tarball_path.display()))?
+                .to_owned()
+        };
+        onnxruntime::validate_archive_entry_path(&raw_path)?;
+
+        let unpacked = entry.unpack_in(extract_root).map_err(|err| {
+            format!(
+                "failed to unpack tar entry '{raw_path}' from '{}': {err}",
+                tarball_path.display()
+            )
+        })?;
+        if !unpacked {
+            return Err(format!(
+                "rejected unsafe tar entry or link '{raw_path}' in '{}'",
+                tarball_path.display()
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Downloads (if absent), SHA-256 verifies, and extracts pinned BSD-2 `libarchive` 3.8.1 sources
@@ -2142,5 +2182,111 @@ requires_random_access = false
         let err =
             fetch_vectorscan(Some(&unrelated)).expect_err("non-empty unrelated dir must fail");
         assert!(err.contains("not empty"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn extract_tar_gz_safely_unpacks_nested_tree_and_skips_pax_global_header() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let tarball = tmp.path().join("tree.tar.gz");
+        {
+            let file = File::create(&tarball).expect("create tarball");
+            let enc = GzEncoder::new(file, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+
+            // Simulate GitHub `git archive` pax_global_header entry.
+            let pax_payload = b"52 comment=deadbeef0123456789abcdef0123456789abcdef01\n";
+            let mut pax_header = tar::Header::new_gnu();
+            pax_header.set_entry_type(tar::EntryType::XGlobalHeader);
+            pax_header.set_mode(0o644);
+            pax_header.set_size(pax_payload.len() as u64);
+            pax_header.set_cksum();
+            builder
+                .append_data(&mut pax_header, "pax_global_header", &pax_payload[..])
+                .expect("append pax global header");
+
+            let mut dir_header = tar::Header::new_gnu();
+            dir_header.set_entry_type(tar::EntryType::Directory);
+            dir_header.set_mode(0o755);
+            dir_header.set_size(0);
+            dir_header.set_cksum();
+            builder
+                .append_data(&mut dir_header, "pkg-1.0/src/", std::io::empty())
+                .expect("append dir");
+
+            let payload = b"/* hs.h */\n";
+            let mut file_header = tar::Header::new_gnu();
+            file_header.set_entry_type(tar::EntryType::Regular);
+            file_header.set_mode(0o644);
+            file_header.set_size(payload.len() as u64);
+            file_header.set_cksum();
+            builder
+                .append_data(&mut file_header, "pkg-1.0/src/hs.h", &payload[..])
+                .expect("append file");
+
+            let enc = builder.into_inner().expect("finish tar");
+            enc.finish().expect("finish gzip");
+        }
+
+        let extract_root = tmp.path().join("extract");
+        fs::create_dir_all(&extract_root).expect("mkdir extract");
+        extract_tar_gz_safely(&tarball, &extract_root).expect("extract tar.gz");
+
+        let extracted_file = extract_root.join("pkg-1.0/src/hs.h");
+        assert!(extracted_file.is_file(), "expected extracted file");
+        assert_eq!(fs::read(&extracted_file).expect("read"), b"/* hs.h */\n");
+        assert!(
+            !extract_root.join("pax_global_header").exists(),
+            "PAX global header must not be materialized on disk"
+        );
+    }
+
+    #[test]
+    fn extract_tar_gz_safely_rejects_path_traversal_and_absolute_entries() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        for (label, raw_name) in [
+            ("parent_dir", b"../escape.txt".as_slice()),
+            ("absolute_path", b"/escape.txt".as_slice()),
+            ("windows_drive", b"C:escape.txt".as_slice()),
+        ] {
+            let tmp = TempDir::new().expect("tempdir");
+            let tarball = tmp.path().join(format!("{label}.tar.gz"));
+            {
+                let file = File::create(&tarball).expect("create tarball");
+                let enc = GzEncoder::new(file, Compression::fast());
+                let mut builder = tar::Builder::new(enc);
+
+                let payload = b"evil";
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(0o644);
+                header.set_size(payload.len() as u64);
+                header.as_gnu_mut().expect("gnu").name[..raw_name.len()].copy_from_slice(raw_name);
+                header.set_cksum();
+                builder
+                    .append(&header, &payload[..])
+                    .expect("append malicious entry");
+
+                let enc = builder.into_inner().expect("finish tar");
+                enc.finish().expect("finish gzip");
+            }
+
+            let extract_root = tmp.path().join("extract");
+            fs::create_dir_all(&extract_root).expect("mkdir extract");
+            let err = extract_tar_gz_safely(&tarball, &extract_root)
+                .expect_err(&format!("{label} must be rejected"));
+            assert!(
+                err.contains("traversal") || err.contains("unsafe"),
+                "unexpected error for {label}: {err}"
+            );
+            assert!(
+                !tmp.path().join("escape.txt").exists(),
+                "file must not be created outside extract_root for {label}"
+            );
+        }
     }
 }

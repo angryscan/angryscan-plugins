@@ -29,7 +29,6 @@ ads-pack = { version = "0.1.0", path = "../../../../angryscan/crates/ads-pack", 
 ads-pattern = { version = "0.1.0", path = "../../../../angryscan/crates/ads-pattern" }
 ads-plugin-runtime = { version = "0.1.0", path = "../../../../angryscan/crates/ads-plugin-runtime" }
 ads-types = { version = "0.1.0", path = "../../../../angryscan/crates/ads-types" }
-tempfile = { workspace = true }
 
 [lints.rust]
 unsafe_code = "deny"
