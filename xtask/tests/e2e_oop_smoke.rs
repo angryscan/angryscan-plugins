@@ -261,6 +261,7 @@ fn e2e_oop_pdfium_and_libarchive_scan_and_reveal() {
                 plugin_dir: ws_root.join("plugins/extractors/ads-extractor-pdfium"),
                 artifact_path: None,
                 target_triple: None,
+                registry_target_triple: None,
                 extra_companions: vec![CompanionSpec {
                     source_path: pdfium_lib,
                     install_relpath: String::from(lib_name),
@@ -270,6 +271,7 @@ fn e2e_oop_pdfium_and_libarchive_scan_and_reveal() {
                 plugin_dir: ws_root.join("plugins/extractors/ads-extractor-libarchive"),
                 artifact_path: None,
                 target_triple: None,
+                registry_target_triple: None,
                 extra_companions: Vec::new(),
             },
         ],

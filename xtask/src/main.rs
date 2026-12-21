@@ -8,8 +8,9 @@ use clap::{Args, Parser, Subcommand};
 use xtask::{
     BundleBuildOptions, FetchNerModelOptions, ModulePackageInput, build_and_sign_bundle,
     discover_workspace_plugins, fetch_libarchive, fetch_ner_model, fetch_onnxruntime,
-    generate_keypair, parse_companion_arg, parse_signing_key_hex, read_plugin_manifest,
-    read_signing_key_file, resolve_plugin_dir, self_verify_bundle, write_keypair_to_dir,
+    fetch_vectorscan, generate_keypair, parse_companion_arg, parse_signing_key_hex,
+    read_plugin_manifest, read_signing_key_file, resolve_plugin_dir, self_verify_bundle,
+    write_keypair_to_dir,
 };
 
 #[derive(Debug, Parser)]
@@ -35,6 +36,12 @@ enum Commands {
     /// Download, SHA-256 verify, and extract pinned BSD-2 `libarchive` 3.8.1 sources into the local cache.
     FetchLibarchive {
         /// Optional destination directory (defaults to `$XDG_CACHE_HOME/angryscan-libarchive/libarchive-3.8.1`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Download (or reuse cached), SHA-256 + byte-size verify, and extract pinned BSD-3 `VectorCamp/vectorscan` 5.4.14 sources into the local cache.
+    FetchVectorscan {
+        /// Optional destination directory (defaults to `$XDG_CACHE_HOME/angryscan-vectorscan/vectorscan-5.4.14`).
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
@@ -82,6 +89,12 @@ struct BundleArgs {
     /// Optional target triple override for `native-c-abi` plugins.
     #[arg(long)]
     target: Option<String>,
+    /// Optional registry target triple override recorded in `index.json` (defaults to `--target` or host triple).
+    #[arg(long)]
+    registry_target: Option<String>,
+    /// Optional prebuilt primary artifact path (only valid when packaging a single plugin).
+    #[arg(long)]
+    artifact_path: Option<PathBuf>,
     /// Optional registry target triple override for `wasm-wit` plugins (defaults to `wasm32-wasip2`).
     #[arg(long)]
     wasm_target: Option<String>,
@@ -145,6 +158,11 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("libarchive_src_dir={}", path.display());
             Ok(())
         }
+        Commands::FetchVectorscan { out_dir } => {
+            let path = fetch_vectorscan(out_dir.as_deref())?;
+            println!("vectorscan_src_dir={}", path.display());
+            Ok(())
+        }
         Commands::FetchOnnxruntime { target, out_dir } => {
             let lib_path = fetch_onnxruntime(target.as_deref(), out_dir.as_deref())?;
             println!("onnxruntime_lib={}", lib_path.display());
@@ -178,19 +196,38 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
-fn run_bundle(workspace_root: PathBuf, args: BundleArgs) -> Result<(), String> {
-    let plugin_dirs = if args.all_plugins {
-        discover_workspace_plugins(&workspace_root)?
+fn resolve_bundle_plugin_dirs(
+    workspace_root: &std::path::Path,
+    args: &BundleArgs,
+) -> Result<Vec<PathBuf>, String> {
+    if args.all_plugins {
+        discover_workspace_plugins(workspace_root)
     } else if !args.plugins.is_empty() {
         args.plugins
             .iter()
-            .map(|p| resolve_plugin_dir(&workspace_root, p))
-            .collect::<Result<Vec<_>, _>>()?
+            .map(|p| resolve_plugin_dir(workspace_root, p))
+            .collect()
     } else {
-        return Err(String::from(
+        Err(String::from(
             "specify at least one `--plugin <id|dir>` or `--all-plugins`",
+        ))
+    }
+}
+
+fn run_bundle(workspace_root: PathBuf, args: BundleArgs) -> Result<(), String> {
+    let plugin_dirs = resolve_bundle_plugin_dirs(&workspace_root, &args)?;
+
+    if let Some(reg_target) = &args.registry_target
+        && reg_target.trim().is_empty()
+    {
+        return Err(String::from("`--registry-target` must not be empty"));
+    }
+
+    if args.artifact_path.is_some() && plugin_dirs.len() > 1 {
+        return Err(String::from(
+            "`--artifact-path` applies to a single plugin and cannot be used when packaging multiple plugins",
         ));
-    };
+    }
 
     if !args.companions.is_empty() && plugin_dirs.len() > 1 {
         return Err(String::from(
@@ -230,14 +267,15 @@ fn run_bundle(workspace_root: PathBuf, args: BundleArgs) -> Result<(), String> {
                 matched_scoped[idx] = true;
             }
         }
-        let target_triple = match manifest.abi {
-            PluginAbi::NativeCAbi => args.target.clone(),
-            PluginAbi::WasmWit => args.wasm_target.clone(),
+        let (target_triple, registry_target_triple) = match manifest.abi {
+            PluginAbi::NativeCAbi => (args.target.clone(), args.registry_target.clone()),
+            PluginAbi::WasmWit => (args.wasm_target.clone(), None),
         };
         modules.push(ModulePackageInput {
             plugin_dir: dir,
-            artifact_path: None,
+            artifact_path: args.artifact_path.clone(),
             target_triple,
+            registry_target_triple,
             extra_companions: extra,
         });
     }
@@ -298,5 +336,61 @@ fn resolve_signing_key(args: &BundleArgs) -> Result<[u8; 32], String> {
         Err(String::from(
             "specify `--signing-key-hex`, `--signing-key-file`, or `--generate-key-out`",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_artifact_path_with_multiple_plugins() {
+        let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let cli = Cli::try_parse_from([
+            "xtask",
+            "bundle",
+            "--all-plugins",
+            "--artifact-path",
+            "/tmp/fake.so",
+            "-o",
+            "/tmp/out.adsbundle",
+            "--signing-key-hex",
+            "0000000000000000000000000000000000000000000000000000000000000001",
+        ])
+        .expect("parse args");
+        let Commands::Bundle(args) = cli.command else {
+            panic!("expected bundle command");
+        };
+        let err =
+            run_bundle(ws.clone(), args).expect_err("must reject --artifact-path with >1 plugin");
+        assert!(
+            err.contains("--artifact-path"),
+            "expected error mentioning --artifact-path, got: {err}"
+        );
+
+        let cli = Cli::try_parse_from([
+            "xtask",
+            "bundle",
+            "--plugin",
+            "ads-engine-vectorscan",
+            "--registry-target",
+            "   ",
+            "-o",
+            "/tmp/out.adsbundle",
+            "--signing-key-hex",
+            "0000000000000000000000000000000000000000000000000000000000000001",
+        ])
+        .expect("parse args");
+        let Commands::Bundle(args) = cli.command else {
+            panic!("expected bundle command");
+        };
+        let err = run_bundle(ws, args).expect_err("must reject blank --registry-target");
+        assert!(
+            err.contains("--registry-target"),
+            "expected error mentioning --registry-target, got: {err}"
+        );
     }
 }

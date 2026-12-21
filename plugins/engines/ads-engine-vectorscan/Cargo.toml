@@ -1,0 +1,44 @@
+[package]
+name = "ads-engine-vectorscan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+build = "build.rs"
+description = "Statically linked BSD-3 Vectorscan 5.4.14 SIMD multi-pattern engine plugin (native-c-abi v1.3)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ads-plugin = { workspace = true }
+ads-plugin-sdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[build-dependencies]
+cmake = "0.1"
+
+[dev-dependencies]
+ads-detect = { version = "0.1.0", path = "../../../../angryscan/crates/ads-detect" }
+ads-mem = { version = "0.1.0", path = "../../../../angryscan/crates/ads-mem" }
+ads-pack = { version = "0.1.0", path = "../../../../angryscan/crates/ads-pack", default-features = false }
+ads-pattern = { version = "0.1.0", path = "../../../../angryscan/crates/ads-pattern" }
+ads-plugin-runtime = { version = "0.1.0", path = "../../../../angryscan/crates/ads-plugin-runtime" }
+ads-types = { version = "0.1.0", path = "../../../../angryscan/crates/ads-types" }
+tempfile = { workspace = true }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
