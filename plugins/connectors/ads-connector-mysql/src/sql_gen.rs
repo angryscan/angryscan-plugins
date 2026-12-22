@@ -266,10 +266,11 @@ pub fn build_streaming_query(
     Ok(sql)
 }
 
-/// Builds a parameterized Reveal `SELECT CAST(`col` AS CHAR)` query for `fetch_locator_slice`.
+/// Builds a parameterized Reveal query using [`select_col_expr`] for `fetch_locator_slice`.
 pub fn build_reveal_query(
     table: &str,
     column: &str,
+    col_kind: MySqlKeyKind,
     keys: &[(String, TypedKeyValue)],
 ) -> SdkResult<String> {
     if keys.is_empty() {
@@ -278,7 +279,7 @@ pub fn build_reveal_query(
         ));
     }
     let quoted_table = quote_table(SqlDialect::MySql, None, table)?;
-    let quoted_col = quote_ident(SqlDialect::MySql, column)?;
+    let col_expr = select_col_expr(column, col_kind)?;
 
     let mut predicates = Vec::with_capacity(keys.len());
     for (key_col, _) in keys {
@@ -286,7 +287,7 @@ pub fn build_reveal_query(
         predicates.push(format!("{qk} = ?"));
     }
     Ok(format!(
-        "SELECT CAST({quoted_col} AS CHAR) FROM {quoted_table} WHERE {} LIMIT 1",
+        "SELECT {col_expr} FROM {quoted_table} WHERE {} LIMIT 1",
         predicates.join(" AND ")
     ))
 }
@@ -406,21 +407,42 @@ mod tests {
             "SELECT CAST(`msg` AS CHAR) FROM `audit_log` LIMIT 50"
         );
 
-        let reveal_sql = build_reveal_query(
-            "users",
-            "phone",
-            &[
-                (String::from("id"), TypedKeyValue::Uint(42)),
-                (
-                    String::from("region"),
-                    TypedKeyValue::String(String::from("eu")),
-                ),
-            ],
-        )
-        .expect("reveal");
+        let reveal_keys = [
+            (String::from("id"), TypedKeyValue::Uint(42)),
+            (
+                String::from("region"),
+                TypedKeyValue::String(String::from("eu")),
+            ),
+        ];
+        let reveal_sql =
+            build_reveal_query("users", "phone", MySqlKeyKind::Text, &reveal_keys).expect("reveal");
         assert_eq!(
             reveal_sql,
             "SELECT CAST(`phone` AS CHAR) FROM `users` WHERE `id` = ? AND `region` = ? LIMIT 1"
+        );
+
+        let binary_reveal_sql = build_reveal_query(
+            "users",
+            "uuid_bin",
+            MySqlKeyKind::from_mysql_type("binary", "binary(16)"),
+            &reveal_keys,
+        )
+        .expect("binary reveal");
+        assert_eq!(
+            binary_reveal_sql,
+            "SELECT HEX(`uuid_bin`) FROM `users` WHERE `id` = ? AND `region` = ? LIMIT 1"
+        );
+
+        let blob_reveal_sql = build_reveal_query(
+            "users",
+            "raw_doc",
+            MySqlKeyKind::from_mysql_type("blob", "blob"),
+            &reveal_keys,
+        )
+        .expect("blob reveal");
+        assert_eq!(
+            blob_reveal_sql,
+            "SELECT HEX(`raw_doc`) FROM `users` WHERE `id` = ? AND `region` = ? LIMIT 1"
         );
     }
 

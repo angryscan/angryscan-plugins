@@ -1729,6 +1729,97 @@ mod tests {
     }
 
     #[test]
+    fn mock_http_cross_origin_open_object_does_not_leak_credentials() {
+        #[derive(Default)]
+        struct KeySink {
+            keys: Vec<String>,
+        }
+        impl DiscoverSink for KeySink {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn emit_object(&mut self, obj: &DiscoveredObject<'_>) -> SdkResult<()> {
+                self.keys.push(obj.opaque_key.to_owned());
+                Ok(())
+            }
+        }
+
+        let srv_rt =
+            PluginTokioRuntime::new("http-mock-xorig", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port_b, rec_b) = spawn_mock_http(&srv_rt, |req| {
+            if req.target == "/target.txt" {
+                return MockResp::bytes(200, b"cross-origin-body".to_vec())
+                    .with_header("Content-Type", "text/plain");
+            }
+            MockResp::bytes(404, b"not found".to_vec())
+        });
+        let (port_a, rec_a) = spawn_mock_http(&srv_rt, move |req| {
+            if req.target == "/start" {
+                return MockResp::bytes(302, Vec::new())
+                    .with_header("Location", format!("http://127.0.0.1:{port_b}/target.txt"));
+            }
+            MockResp::bytes(404, b"not found".to_vec())
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "seed_urls": [format!("http://127.0.0.1:{port_a}/start")],
+            "auth_mode": "bearer",
+            "bearer_token": "super-secret-token",
+            "custom_headers": {
+                "X-Api-Key": "custom-secret-key"
+            }
+        }));
+
+        let mut sink = KeySink::default();
+        plugin
+            .discover_objects_with_sink(0, None, None, &mut sink)
+            .expect("discover");
+        let expected_key = format!("http://127.0.0.1:{port_b}/target.txt");
+        assert_eq!(sink.keys, vec![expected_key.clone()]);
+
+        let mut handle = plugin
+            .open_object(&expected_key, ConnectorOpenMode::Read)
+            .expect("open cross-origin key");
+        let mut buf = [0_u8; 64];
+        let n = plugin.read_bytes(&mut handle, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"cross-origin-body");
+
+        // Seed origin A received the configured credentials.
+        let reqs_a = rec_a.lock().expect("lock a");
+        assert!(!reqs_a.is_empty());
+        assert_eq!(
+            reqs_a[0].header("authorization"),
+            Some("Bearer super-secret-token")
+        );
+        assert_eq!(reqs_a[0].header("x-api-key"), Some("custom-secret-key"));
+        drop(reqs_a);
+
+        // Cross-origin B must NEVER receive Authorization or custom_headers on discovery OR open_object.
+        let reqs_b = rec_b.lock().expect("lock b");
+        assert!(
+            reqs_b.len() >= 2,
+            "expected both discovery redirect and open_object requests to origin B, got {}",
+            reqs_b.len()
+        );
+        for req in reqs_b.iter() {
+            assert!(
+                req.header("authorization").is_none(),
+                "Authorization leaked to cross-origin B on {} {}",
+                req.method,
+                req.target
+            );
+            assert!(
+                req.header("x-api-key").is_none(),
+                "custom header leaked to cross-origin B on {} {}",
+                req.method,
+                req.target
+            );
+        }
+        drop(reqs_b);
+        drop(srv_rt);
+    }
+
+    #[test]
     #[ignore = "requires live local HTTPS + custom CA server (run with ADS_CONN_IT=1 in Task 2.4)"]
     fn integration_live_https_smoke() {
         if std::env::var("ADS_CONN_IT").as_deref() != Ok("1") {

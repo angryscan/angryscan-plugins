@@ -144,7 +144,11 @@ impl HttpConnectorClient {
     ) -> SdkResult<(Response, Url)> {
         let mut current_url = initial_url.clone();
         let mut current_method = method;
-        let mut send_credentials = true;
+        let mut send_credentials = self
+            .config
+            .seed_urls
+            .iter()
+            .any(|seed| is_same_origin(seed, initial_url));
 
         for _hop in 0..=MAX_REDIRECTS {
             let mut req = self

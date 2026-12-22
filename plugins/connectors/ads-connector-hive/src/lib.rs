@@ -28,7 +28,6 @@ use ads_plugin_sdk::{
 use crate::config::{HiveConfig, HiveTableKey};
 use crate::sql_gen::{
     HIVE_CURSOR_VERSION, HiveCursor, build_reveal_query, build_select_query, parse_reveal_segments,
-    slice_utf8_bytes,
 };
 use crate::tcliservice::{HandleId, HiveClient, HiveColumnInfo, HiveKeyKind};
 
@@ -300,9 +299,10 @@ impl HiveConnector {
                 let fetch_res = client.fetch_results(&op, 1).await;
                 let _ = client.close_operation(&op).await;
                 let (rows, _) = fetch_res?;
-                Ok::<Option<String>, SdkError>(
-                    rows.into_iter().next().and_then(|mut r| r.pop()).flatten(),
-                )
+                let Some(mut row) = rows.into_iter().next() else {
+                    return Err(SdkError::not_found("target row not found for locator"));
+                };
+                Ok::<Option<String>, SdkError>(row.pop().flatten())
             }
             .await;
             let _ = client.close_session().await;
@@ -310,8 +310,7 @@ impl HiveConnector {
         })?;
 
         let text = value.unwrap_or_default();
-        let slice = slice_utf8_bytes(&text, target.byte_range)?;
-        Ok(slice.to_vec())
+        Ok(text.into_bytes())
     }
 
     fn discover_with_filter(
@@ -869,7 +868,11 @@ mod tests {
                             if let Ok(sql) = r.read_string()
                                 && sql.contains("CAST(")
                             {
-                                state.last_op = String::from("Reveal");
+                                if sql.contains("= 999") {
+                                    state.last_op = String::from("RevealEmpty");
+                                } else {
+                                    state.last_op = String::from("Reveal");
+                                }
                             }
                         } else {
                             let _ = r.skip(ft, 0);
@@ -929,6 +932,9 @@ mod tests {
                         } else {
                             w.write_list_begin(T_STRUCT, 0);
                         }
+                    }
+                    "RevealEmpty" => {
+                        w.write_list_begin(T_STRUCT, 0);
                     }
                     _ => {
                         // Return 2 rows across 2 FetchResults calls (1 row each) with hasMoreRows=false!
@@ -1131,7 +1137,7 @@ mod tests {
         assert_eq!(batch.rows[1].fields.len(), 1);
         assert!(batch.cursor.is_some());
 
-        // Reveal WITH cursor_column
+        // Reveal WITH cursor_column: must return FULL UTF-8 cell text even when byte_range.start > 0
         let row_loc =
             encode_row_locator(&[(String::from("id"), TypedKeyValue::Int(1))]).expect("loc");
         let segs = vec![LocatorSegment::DbRecord {
@@ -1139,10 +1145,32 @@ mod tests {
             table: String::from("users"),
             row_locator: row_loc,
             column: String::from("email"),
-            byte_range: Some((0, 5)),
+            byte_range: Some((6, 13)),
         }];
         let seg_json = serde_json::to_vec(&segs).expect("json");
-        assert_eq!(plugin.reveal_bytes(&seg_json).expect("reveal"), b"alice");
+        assert_eq!(
+            plugin.reveal_bytes(&seg_json).expect("reveal"),
+            b"alice@example.com"
+        );
+
+        // Reveal when 0 rows returned -> ADS_ERR_NOT_FOUND
+        let missing_loc =
+            encode_row_locator(&[(String::from("id"), TypedKeyValue::Int(999))]).expect("loc");
+        let missing_segs = vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("dw")),
+            table: String::from("users"),
+            row_locator: missing_loc,
+            column: String::from("email"),
+            byte_range: Some((0, 5)),
+        }];
+        let missing_json = serde_json::to_vec(&missing_segs).expect("missing json");
+        let missing_err = plugin
+            .reveal_bytes(&missing_json)
+            .expect_err("0-row reveal must return not_found");
+        assert_eq!(
+            missing_err.status(),
+            ads_plugin_sdk::error::ADS_ERR_NOT_FOUND
+        );
 
         // Reveal with mismatched key column -> invalid_argument
         let bad_loc =

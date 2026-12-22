@@ -34,7 +34,7 @@ use crate::client::{
 use crate::config::{PgConfig, PgTableKey};
 use crate::sql_gen::{
     PG_CURSOR_VERSION, PaginationMode, PgCursor, PgCursorMode, parse_reveal_segments,
-    select_pagination_mode, slice_utf8_bytes,
+    select_pagination_mode,
 };
 
 /// Native PostgreSQL / Amazon Redshift tabular connector plugin.
@@ -271,8 +271,7 @@ impl ConnectorPlugin for PostgresConnector {
         ))?;
 
         let text = value.unwrap_or_default();
-        let slice = slice_utf8_bytes(&text, target.byte_range)?;
-        out_buf.write_bytes(slice)
+        out_buf.write_bytes(text.as_bytes())
     }
 
     fn write_object(

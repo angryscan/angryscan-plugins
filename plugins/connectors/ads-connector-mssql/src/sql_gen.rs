@@ -338,11 +338,12 @@ pub fn build_streaming_query(
     ))
 }
 
-/// Builds a parameterized T-SQL Reveal query (`SELECT TOP (1) CAST([col] AS NVARCHAR(MAX))`).
+/// Builds a parameterized T-SQL Reveal query (`SELECT TOP (1) <select_col_expr>`).
 pub fn build_reveal_query(
     schema: Option<&str>,
     table: &str,
     column: &str,
+    col_display: MssqlColDisplay,
     keys: &[(String, TypedKeyValue)],
 ) -> SdkResult<String> {
     if keys.is_empty() {
@@ -351,7 +352,7 @@ pub fn build_reveal_query(
         ));
     }
     let quoted_table = quote_table(SqlDialect::Mssql, schema, table)?;
-    let quoted_col = quote_ident(SqlDialect::Mssql, column)?;
+    let col_expr = select_col_expr(column, col_display)?;
 
     let mut predicates = Vec::with_capacity(keys.len());
     for (idx, (key_col, _)) in keys.iter().enumerate() {
@@ -359,7 +360,7 @@ pub fn build_reveal_query(
         predicates.push(format!("{qk} = @P{}", idx + 1));
     }
     Ok(format!(
-        "SELECT TOP (1) CAST({quoted_col} AS NVARCHAR(MAX)) FROM {quoted_table} WHERE {}",
+        "SELECT TOP (1) {col_expr} FROM {quoted_table} WHERE {}",
         predicates.join(" AND ")
     ))
 }
@@ -519,19 +520,85 @@ mod tests {
             "SELECT TOP (@P1) CAST([msg] AS NVARCHAR(MAX)), CONVERT(NVARCHAR(MAX), CAST([img] AS VARBINARY(MAX)), 2), CONVERT(NVARCHAR(MAX), [ts], 127) FROM [dbo].[audit]"
         );
 
+        let reveal_keys = [
+            (String::from("tenant_id"), TypedKeyValue::Int(1)),
+            (String::from("id"), TypedKeyValue::Int(42)),
+        ];
         let reveal_sql = build_reveal_query(
             Some("dbo"),
             "users",
             "ssn",
-            &[
-                (String::from("tenant_id"), TypedKeyValue::Int(1)),
-                (String::from("id"), TypedKeyValue::Int(42)),
-            ],
+            MssqlColDisplay::Default,
+            &reveal_keys,
         )
         .expect("reveal");
         assert_eq!(
             reveal_sql,
             "SELECT TOP (1) CAST([ssn] AS NVARCHAR(MAX)) FROM [dbo].[users] WHERE [tenant_id] = @P1 AND [id] = @P2"
+        );
+    }
+
+    #[test]
+    fn builds_reveal_query_using_select_col_expr_for_special_types() {
+        let reveal_keys = [
+            (String::from("tenant_id"), TypedKeyValue::Int(1)),
+            (String::from("id"), TypedKeyValue::Int(42)),
+        ];
+
+        assert_eq!(
+            build_reveal_query(
+                Some("dbo"),
+                "docs",
+                "img",
+                MssqlColDisplay::from_mssql_type("image"),
+                &reveal_keys,
+            )
+            .expect("image reveal"),
+            "SELECT TOP (1) CONVERT(NVARCHAR(MAX), CAST([img] AS VARBINARY(MAX)), 2) FROM [dbo].[docs] WHERE [tenant_id] = @P1 AND [id] = @P2"
+        );
+        assert_eq!(
+            build_reveal_query(
+                Some("dbo"),
+                "docs",
+                "payload",
+                MssqlColDisplay::from_mssql_type("varbinary"),
+                &reveal_keys,
+            )
+            .expect("binary reveal"),
+            "SELECT TOP (1) CONVERT(NVARCHAR(MAX), [payload], 2) FROM [dbo].[docs] WHERE [tenant_id] = @P1 AND [id] = @P2"
+        );
+        assert_eq!(
+            build_reveal_query(
+                Some("dbo"),
+                "docs",
+                "birth_date",
+                MssqlColDisplay::from_mssql_type("date"),
+                &reveal_keys,
+            )
+            .expect("date reveal"),
+            "SELECT TOP (1) CONVERT(NVARCHAR(MAX), [birth_date], 23) FROM [dbo].[docs] WHERE [tenant_id] = @P1 AND [id] = @P2"
+        );
+        assert_eq!(
+            build_reveal_query(
+                Some("dbo"),
+                "docs",
+                "created_at",
+                MssqlColDisplay::from_mssql_type("datetime2"),
+                &reveal_keys,
+            )
+            .expect("datetime reveal"),
+            "SELECT TOP (1) CONVERT(NVARCHAR(MAX), [created_at], 126) FROM [dbo].[docs] WHERE [tenant_id] = @P1 AND [id] = @P2"
+        );
+        assert_eq!(
+            build_reveal_query(
+                Some("dbo"),
+                "docs",
+                "updated_at",
+                MssqlColDisplay::from_mssql_type("datetimeoffset"),
+                &reveal_keys,
+            )
+            .expect("datetimeoffset reveal"),
+            "SELECT TOP (1) CONVERT(NVARCHAR(MAX), [updated_at], 127) FROM [dbo].[docs] WHERE [tenant_id] = @P1 AND [id] = @P2"
         );
     }
 

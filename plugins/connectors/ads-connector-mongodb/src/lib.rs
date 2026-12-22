@@ -29,7 +29,7 @@ use tokio::sync::OnceCell;
 
 use crate::bson_util::{
     MONGO_CURSOR_VERSION, MongoCursor, bson_id_to_extjson, build_projection_for_dot_path,
-    extract_flattened_field, flatten_document, parse_reveal_segments, slice_utf8_bytes,
+    extract_flattened_field, flatten_document, parse_reveal_segments,
 };
 use crate::client::{
     build_client, discover_collections, fetch_keyset_batch, fetch_reveal_doc, ping_server,
@@ -332,12 +332,8 @@ impl ConnectorPlugin for MongoConnector {
             .await
         })?;
 
-        let value = doc
-            .as_ref()
-            .and_then(|d| extract_flattened_field(d, &target.field_path))
-            .unwrap_or_default();
-        let slice = slice_utf8_bytes(&value, target.byte_range)?;
-        out_buf.write_bytes(slice)
+        let value = extract_reveal_value(doc.as_ref(), &target.field_path)?;
+        out_buf.write_bytes(value.as_bytes())
     }
 
     fn write_object(
@@ -460,6 +456,13 @@ impl MongoConnector {
 async fn get_or_init_client(cell: &OnceCell<Client>, cfg: &MongoConfig) -> SdkResult<Client> {
     let client_ref = cell.get_or_try_init(|| build_client(cfg)).await?;
     Ok(client_ref.clone())
+}
+
+fn extract_reveal_value(doc: Option<&Document>, field_path: &str) -> SdkResult<String> {
+    let Some(doc) = doc else {
+        return Err(SdkError::not_found("target document not found for locator"));
+    };
+    Ok(extract_flattened_field(doc, field_path).unwrap_or_default())
 }
 
 fn effective_batch_limit(batch_size: usize, limiter: &FastScanLimiter) -> u64 {
@@ -613,7 +616,7 @@ mod tests {
             table: String::from("users"),
             row_locator: row_loc,
             column: String::from("profile.email"),
-            byte_range: Some((0, 5)),
+            byte_range: Some((6, 13)),
         }];
         let seg_json = serde_json::to_vec(&segs).expect("json");
         let target = parse_reveal_segments(&seg_json).expect("parse reveal");
@@ -621,11 +624,17 @@ mod tests {
         assert_eq!(target.collection, "users");
         assert_eq!(target.field_path, "profile.email");
         assert_eq!(target.document_id, Bson::ObjectId(oid));
-        let extracted = extract_flattened_field(&doc, &target.field_path).expect("extracted");
-        assert_eq!(
-            slice_utf8_bytes(&extracted, target.byte_range).expect("slice"),
-            b"alice"
-        );
+        assert_eq!(target.byte_range, Some((6, 13)));
+        // Reveal must return full UTF-8 cell value (not pre-sliced to byte_range).
+        let revealed = extract_reveal_value(Some(&doc), &target.field_path).expect("revealed");
+        assert_eq!(revealed.as_bytes(), b"alice@example.com");
+        // Missing field in existing document -> empty cell bytes.
+        let empty = extract_reveal_value(Some(&doc), "profile.missing").expect("missing field");
+        assert_eq!(empty.as_bytes(), b"");
+        // Missing document (find_one returned None) -> ADS_ERR_NOT_FOUND.
+        let err = extract_reveal_value(None, &target.field_path)
+            .expect_err("missing document must return not_found");
+        assert_eq!(err.status(), ads_plugin_sdk::error::ADS_ERR_NOT_FOUND);
     }
 
     #[test]

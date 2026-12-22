@@ -30,7 +30,6 @@ use crate::client::{ClickHouseClient, ColumnInfo, DiscoveredTable};
 use crate::config::{ClickHouseConfig, ClickHouseTableKey};
 use crate::sql_gen::{
     CH_CURSOR_VERSION, ChCursor, build_reveal_query, build_select_query, parse_reveal_segments,
-    slice_utf8_bytes,
 };
 
 /// Native `ClickHouse` tabular connector plugin.
@@ -292,14 +291,11 @@ impl ClickHouseConnector {
         let rows = self
             .runtime
             .block_on(client.query_compact_rows(&sql, 1, || false))?;
-        let text = rows
-            .into_iter()
-            .next()
-            .and_then(|mut r| r.pop())
-            .flatten()
-            .unwrap_or_default();
-        let slice = slice_utf8_bytes(&text, target.byte_range)?;
-        Ok(slice.to_vec())
+        let Some(mut row) = rows.into_iter().next() else {
+            return Err(SdkError::not_found("target row not found for locator"));
+        };
+        let text = row.pop().flatten().unwrap_or_default();
+        Ok(text.into_bytes())
     }
 
     fn test_connection_detail<C: Fn() -> bool>(&self, is_cancelled: C) -> SdkResult<String> {
@@ -939,6 +935,12 @@ mod tests {
                 );
             }
             if req.body.contains("SELECT toString(\"email\")") {
+                if req.body.contains("WHERE \"id\" = 999") {
+                    return (200, String::new());
+                }
+                if req.body.contains("WHERE \"id\" = 2") {
+                    return (200, String::from("[null]\n"));
+                }
                 return (200, String::from("[\"alice@example.com\"]\n"));
             }
             if req.body.contains("WHERE \"id\" > 1") {
@@ -1068,7 +1070,7 @@ mod tests {
                 .is_none()
         );
 
-        // Reveal WITH configured key
+        // Reveal WITH configured key: must return FULL UTF-8 cell text even when byte_range.start > 0
         let row_loc =
             encode_row_locator(&[(String::from("id"), TypedKeyValue::Uint(1))]).expect("loc");
         let segments = vec![LocatorSegment::DbRecord {
@@ -1076,12 +1078,12 @@ mod tests {
             table: String::from("users"),
             row_locator: row_loc,
             column: String::from("email"),
-            byte_range: Some((0, 5)),
+            byte_range: Some((6, 13)),
         }];
         let seg_json = serde_json::to_vec(&segments).expect("seg json");
         assert_eq!(
             plugin.reveal_bytes(&seg_json).expect("reveal bytes"),
-            b"alice"
+            b"alice@example.com"
         );
         let mut out_bytes = [std::mem::MaybeUninit::uninit(); 64];
         let mut slice = MutableSlice::new(&mut out_bytes);
@@ -1092,7 +1094,39 @@ mod tests {
                 &mut slice,
             )
             .expect("reveal");
-        assert_eq!(slice.written_len(), b"alice".len());
+        assert_eq!(slice.written_len(), b"alice@example.com".len());
+
+        // Reveal when 0 rows returned -> ADS_ERR_NOT_FOUND
+        let missing_loc =
+            encode_row_locator(&[(String::from("id"), TypedKeyValue::Uint(999))]).expect("loc");
+        let missing_segs = vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("analytics")),
+            table: String::from("users"),
+            row_locator: missing_loc,
+            column: String::from("email"),
+            byte_range: Some((0, 5)),
+        }];
+        let missing_json = serde_json::to_vec(&missing_segs).expect("missing json");
+        let missing_err = plugin
+            .reveal_bytes(&missing_json)
+            .expect_err("0-row reveal must return not_found");
+        assert_eq!(
+            missing_err.status(),
+            ads_plugin_sdk::error::ADS_ERR_NOT_FOUND
+        );
+
+        // Reveal when row exists with SQL NULL -> Ok(empty bytes)
+        let null_loc =
+            encode_row_locator(&[(String::from("id"), TypedKeyValue::Uint(2))]).expect("loc");
+        let null_segs = vec![LocatorSegment::DbRecord {
+            schema: Some(String::from("analytics")),
+            table: String::from("users"),
+            row_locator: null_loc,
+            column: String::from("email"),
+            byte_range: None,
+        }];
+        let null_json = serde_json::to_vec(&null_segs).expect("null json");
+        assert_eq!(plugin.reveal_bytes(&null_json).expect("null reveal"), b"");
 
         // Reveal with mismatched key column -> invalid_argument
         let wrong_loc = encode_row_locator(&[(String::from("other_col"), TypedKeyValue::Uint(1))])

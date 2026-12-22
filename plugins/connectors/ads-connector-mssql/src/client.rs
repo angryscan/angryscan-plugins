@@ -438,8 +438,49 @@ pub async fn fetch_reveal_value(
     column: &str,
     keys: &[(String, TypedKeyValue)],
 ) -> SdkResult<Option<String>> {
-    let sql = build_reveal_query(schema, table, column, keys)?;
+    if keys.is_empty() {
+        return Err(SdkError::invalid_argument(
+            "reveal locator must contain at least one key",
+        ));
+    }
     let mut client = Box::pin(connect_read_only(cfg)).await?;
+
+    let meta_row = tokio::time::timeout(cfg.query_timeout, async {
+        let q = if let Some(s) = schema {
+            let mut q = Query::new(
+                "SELECT CAST(DATA_TYPE AS NVARCHAR(128)) \
+                 FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE TABLE_SCHEMA = @P1 AND TABLE_NAME = @P2 AND COLUMN_NAME = @P3",
+            );
+            q.bind(s);
+            q.bind(table);
+            q.bind(column);
+            q
+        } else {
+            let mut q = Query::new(
+                "SELECT CAST(DATA_TYPE AS NVARCHAR(128)) \
+                 FROM INFORMATION_SCHEMA.COLUMNS \
+                 WHERE TABLE_SCHEMA = SCHEMA_NAME() AND TABLE_NAME = @P1 AND COLUMN_NAME = @P2",
+            );
+            q.bind(table);
+            q.bind(column);
+            q
+        };
+        let stream = q.query(&mut client).await?;
+        stream.into_row().await
+    })
+    .await
+    .map_err(|_| SdkError::io("mssql reveal column metadata timed out"))?
+    .map_err(|err| map_mssql_error(cfg, "mssql reveal column metadata failed", &err))?;
+
+    let Some(meta_row) = meta_row else {
+        return Err(SdkError::not_found(format!(
+            "column '{column}' not found in table '{table}'"
+        )));
+    };
+    let data_type = meta_row.get::<&str, _>(0).unwrap_or_default();
+    let col_display = MssqlColDisplay::from_mssql_type(data_type);
+    let sql = build_reveal_query(schema, table, column, col_display, keys)?;
 
     let row = tokio::time::timeout(cfg.query_timeout, async {
         let mut q = Query::new(sql);

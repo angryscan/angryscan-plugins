@@ -195,7 +195,7 @@ impl ConnectorPlugin for WebDavConnector {
         Ok(ConnectorObjectMeta {
             total_len: handle.meta.total_len,
             mtime_ns: handle.meta.mtime_ns,
-            supports_random_access: true,
+            supports_random_access: handle.meta.supports_random_access,
             etag_or_inode: handle.meta.etag.clone(),
             content_type: handle.meta.content_type.clone(),
         })
@@ -1494,6 +1494,68 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].target, "/dav/allowed/");
         drop(reqs);
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn mock_webdav_reports_supports_random_access_from_server_response() {
+        let srv_rt = PluginTokioRuntime::new("dav-mock-ra", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, _recorded) = spawn_mock_webdav(&srv_rt, |req| match req.target.as_str() {
+            "/dav/no-range.bin" => MockResp::text(200, "0123456789"),
+            "/dav/partial.bin" => {
+                MockResp::text(206, "0").with_header("Content-Range", "bytes 0-0/10")
+            }
+            "/dav/accept-ranges.bin" => {
+                MockResp::text(200, "0123456789").with_header("Accept-Ranges", "bytes")
+            }
+            "/dav/empty.bin" => MockResp::text(416, "").with_header("Content-Range", "bytes */0"),
+            _ => MockResp::text(404, ""),
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": format!("http://127.0.0.1:{port}/dav")
+        }));
+
+        let no_range_handle = plugin
+            .open_object("no-range.bin", ConnectorOpenMode::RandomAccess)
+            .expect("open no-range");
+        assert!(
+            !plugin
+                .get_object_meta(&no_range_handle)
+                .expect("meta")
+                .supports_random_access
+        );
+
+        let partial_handle = plugin
+            .open_object("partial.bin", ConnectorOpenMode::RandomAccess)
+            .expect("open partial");
+        assert!(
+            plugin
+                .get_object_meta(&partial_handle)
+                .expect("meta")
+                .supports_random_access
+        );
+
+        let accept_handle = plugin
+            .open_object("accept-ranges.bin", ConnectorOpenMode::RandomAccess)
+            .expect("open accept-ranges");
+        assert!(
+            plugin
+                .get_object_meta(&accept_handle)
+                .expect("meta")
+                .supports_random_access
+        );
+
+        let empty_handle = plugin
+            .open_object("empty.bin", ConnectorOpenMode::RandomAccess)
+            .expect("open empty");
+        assert!(
+            plugin
+                .get_object_meta(&empty_handle)
+                .expect("meta")
+                .supports_random_access
+        );
+
         drop(srv_rt);
     }
 

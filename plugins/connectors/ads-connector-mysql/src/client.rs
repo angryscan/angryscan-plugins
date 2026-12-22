@@ -432,8 +432,34 @@ pub async fn fetch_reveal_value(
     column: &str,
     keys: &[(String, TypedKeyValue)],
 ) -> SdkResult<Option<String>> {
-    let sql = build_reveal_query(table, column, keys)?;
+    if keys.is_empty() {
+        return Err(SdkError::invalid_argument(
+            "reveal locator must contain at least one key",
+        ));
+    }
     let mut conn = connect_read_only(cfg).await?;
+
+    let col_meta: Option<(String, String)> = tokio::time::timeout(
+        cfg.query_timeout,
+        conn.exec_first(
+            "SELECT data_type, column_type \
+             FROM information_schema.columns \
+             WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
+            (table, column),
+        ),
+    )
+    .await
+    .map_err(|_| SdkError::io("mysql reveal column metadata timed out"))?
+    .map_err(|err| map_mysql_error(cfg, "mysql reveal column metadata failed", &err))?;
+
+    let Some((data_type, column_type)) = col_meta else {
+        return Err(SdkError::not_found(format!(
+            "column '{column}' not found in table '{table}'"
+        )));
+    };
+    let col_kind = MySqlKeyKind::from_mysql_type(&data_type, &column_type);
+    let sql = build_reveal_query(table, column, col_kind, keys)?;
+
     let params: Vec<Value> = keys
         .iter()
         .map(|(_, val)| typed_key_to_mysql_value(val))

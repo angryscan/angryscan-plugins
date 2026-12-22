@@ -40,6 +40,8 @@ pub struct OpenedObjectMeta {
     pub etag: Option<String>,
     /// Object `Content-Type` header value.
     pub content_type: Option<String>,
+    /// Whether the server supports byte `Range` random access.
+    pub supports_random_access: bool,
 }
 
 /// Result of `PutObject`.
@@ -575,12 +577,16 @@ fn extract_object_meta(headers: &HeaderMap, status: u16) -> OpenedObjectMeta {
     let etag = header_str(headers, "etag").map(str::to_owned);
     let content_type = header_str(headers, "content-type").map(str::to_owned);
     let mtime_ns = header_str(headers, "last-modified").and_then(parse_http_or_rfc3339_ns);
+    let accept_ranges_bytes = header_str(headers, "accept-ranges")
+        .is_some_and(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("bytes")));
+    let supports_random_access = matches!(status, 206 | 416) || accept_ranges_bytes;
 
     OpenedObjectMeta {
         total_len,
         mtime_ns,
         etag,
         content_type,
+        supports_random_access,
     }
 }
 
