@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "xtask",
+    "libs/ads-connector-common",
     "plugins/analyzers/*",
     "plugins/engines/*",
     "plugins/extractors/*",
@@ -20,12 +21,20 @@ authors = ["Angry Data Scanner Contributors"]
 [workspace.dependencies]
 ads-plugin = { version = "0.1.0", path = "../angryscan/crates/ads-plugin" }
 ads-plugin-sdk = { version = "0.1.0", path = "../angryscan/crates/ads-plugin-sdk" }
+ads-types = { version = "0.1.0", path = "../angryscan/crates/ads-types" }
+base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 getrandom = "0.4"
+globset = "0.4"
 hex = "0.4"
 ndarray = "0.17"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-20"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "charset", "http2", "json"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -33,8 +42,12 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1.1"
+url = "2"
 wit-bindgen = "0.57"
+zeroize = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
