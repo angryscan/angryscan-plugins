@@ -4,6 +4,7 @@ members = [
     "xtask",
     "libs/ads-connector-common",
     "plugins/analyzers/*",
+    "plugins/connectors/*",
     "plugins/engines/*",
     "plugins/extractors/*",
     "plugins/exporters/*",
@@ -42,7 +43,7 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1.1"
 url = "2"
