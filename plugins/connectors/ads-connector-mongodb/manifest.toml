@@ -1,0 +1,17 @@
+id = "ads-connector-mongodb"
+version = "0.1.0"
+kind = "connector"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["connector", "tabular"]
+description = "Read-only MongoDB tabular connector plugin with BSON dot-path flattening, _id Extended JSON keyset cursor resume, and FastScan limit pushdown."
+
+[connector]
+category = "tabular"
+uri_schemes = ["mongodb", "mongodb+srv"]
+supports_write_back = false
+supports_cursor_resume = true
+supports_random_access = false
+supports_test_connection = true
