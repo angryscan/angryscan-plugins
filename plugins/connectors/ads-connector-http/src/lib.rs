@@ -417,11 +417,7 @@ impl HttpConnector {
 
             pages_visited += 1;
 
-            let size = fetch.meta.total_len.unwrap_or(if fetch.html_overflowed {
-                0
-            } else {
-                fetch.bytes_read
-            });
+            let (size, budget_bytes) = Self::discovery_size_and_budget(&fetch);
             let effective_key = canonical_http_key(&fetch.effective_url);
             // Deduplicate if a redirect landed on an already-visited URL.
             if effective_key != current_key && !visited.insert(effective_key.clone()) {
@@ -436,9 +432,10 @@ impl HttpConnector {
                 !html_exceeded_per_object_limit && (max_per_object == 0 || size <= max_per_object);
 
             if size_ok && filter.is_allowed(path_for_glob) {
-                let total_ok = max_total == 0 || total_bytes_seen.saturating_add(size) <= max_total;
+                let total_ok =
+                    max_total == 0 || total_bytes_seen.saturating_add(budget_bytes) <= max_total;
                 if total_ok {
-                    total_bytes_seen = total_bytes_seen.saturating_add(size);
+                    total_bytes_seen = total_bytes_seen.saturating_add(budget_bytes);
                     let display_uri = format_safe_url(&fetch.effective_url);
                     let file_name = extract_file_name(fetch.effective_url.path());
                     let extension = file_name.and_then(extract_extension);
@@ -474,6 +471,25 @@ impl HttpConnector {
         }
 
         Ok(())
+    }
+
+    /// Returns `(reported_total_bytes, budget_bytes)` for a discovered HTTP object.
+    ///
+    /// When an HTML response without `Content-Length` overflows the crawl cap, `reported_total_bytes`
+    /// stays `0` (unknown size) while `budget_bytes` uses `bytes_read + 1` so `max_total_bytes` still
+    /// accounts for the overflowing page.
+    fn discovery_size_and_budget(fetch: &client::DiscoveryFetch) -> (u64, u64) {
+        let size = fetch.meta.total_len.unwrap_or(if fetch.html_overflowed {
+            0
+        } else {
+            fetch.bytes_read
+        });
+        let budget = fetch.meta.total_len.unwrap_or(if fetch.html_overflowed {
+            fetch.bytes_read.saturating_add(1)
+        } else {
+            fetch.bytes_read
+        });
+        (size, budget)
     }
 
     fn compile_glob_filter(
@@ -1522,6 +1538,194 @@ mod tests {
             .write_object(&host, &req, &mut reader, &mut slice)
             .expect_err("write_object must be unsupported");
         assert_eq!(err.status(), ads_plugin_sdk::error::ADS_ERR_UNSUPPORTED);
+    }
+
+    #[test]
+    fn fetch_for_discovery_handles_exact_boundary_overflow_and_empty_body() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let srv_rt = PluginTokioRuntime::new("http-chunk-f14", DEFAULT_WORKER_THREADS).expect("rt");
+        let port = srv_rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut req_buf = [0_u8; 2048];
+                        let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                        let target = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        match target {
+                            "/overflow-after-boundary" => {
+                                // Send headers + exact 10-byte chunk first, pause so reqwest reads
+                                // it and reaches remaining == 0, then send a trailing 1-byte chunk.
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.write_all(b"a\r\n0123456789\r\n").await;
+                                let _ = stream.flush().await;
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                let _ = stream.write_all(b"1\r\nX\r\n0\r\n\r\n").await;
+                                let _ = stream.flush().await;
+                            }
+                            "/exact-boundary" => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.write_all(b"a\r\n0123456789\r\n0\r\n\r\n").await;
+                                let _ = stream.flush().await;
+                            }
+                            "/empty-body" => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.flush().await;
+                            }
+                            _ => {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            });
+            port
+        });
+
+        let cfg = HttpConfig::from_json(
+            serde_json::json!({
+                "seed_urls": [format!("http://127.0.0.1:{port}/overflow-after-boundary")]
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("cfg");
+        let client = HttpConnectorClient::new(&cfg).expect("client");
+
+        // 1. Exact 10 bytes followed by trailing non-empty chunk overflows html_byte_limit=10.
+        let url_over =
+            Url::parse(&format!("http://127.0.0.1:{port}/overflow-after-boundary")).expect("url");
+        let fetch_over = srv_rt
+            .block_on(client.fetch_for_discovery(&url_over, true, 10))
+            .expect("fetch overflow");
+        assert!(fetch_over.html_overflowed);
+        assert_eq!(fetch_over.bytes_read, 10);
+        assert!(fetch_over.meta.total_len.is_none());
+
+        // 2. Exact 10 bytes followed by EOF does NOT overflow and sets total_len=Some(10).
+        let url_exact =
+            Url::parse(&format!("http://127.0.0.1:{port}/exact-boundary")).expect("url");
+        let fetch_exact = srv_rt
+            .block_on(client.fetch_for_discovery(&url_exact, true, 10))
+            .expect("fetch exact");
+        assert!(!fetch_exact.html_overflowed);
+        assert_eq!(fetch_exact.bytes_read, 10);
+        assert_eq!(fetch_exact.meta.total_len, Some(10));
+
+        // 3. Empty chunked body with html_byte_limit=0 does NOT report overflow.
+        let url_empty = Url::parse(&format!("http://127.0.0.1:{port}/empty-body")).expect("url");
+        let fetch_empty = srv_rt
+            .block_on(client.fetch_for_discovery(&url_empty, true, 0))
+            .expect("fetch empty");
+        assert!(!fetch_empty.html_overflowed);
+        assert_eq!(fetch_empty.bytes_read, 0);
+        assert_eq!(fetch_empty.meta.total_len, Some(0));
+
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn overflowing_html_without_content_length_respects_max_total_bytes() {
+        #[derive(Default)]
+        struct SizedSink {
+            items: Vec<(String, u64)>,
+        }
+        impl DiscoverSink for SizedSink {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn emit_object(&mut self, obj: &DiscoveredObject<'_>) -> SdkResult<()> {
+                self.items.push((obj.uri.to_owned(), obj.total_bytes));
+                Ok(())
+            }
+        }
+
+        let srv_rt =
+            PluginTokioRuntime::new("http-overflow-budget", DEFAULT_WORKER_THREADS).expect("rt");
+        let mut big_html = Vec::with_capacity(MAX_HTML_CRAWL_BYTES + 128);
+        big_html.extend_from_slice(br#"<html><body><a href="/next.txt">next</a>"#);
+        big_html.resize(MAX_HTML_CRAWL_BYTES + 64, b'a');
+        let big_html = Arc::new(big_html);
+
+        let (port, _) = spawn_mock_http(&srv_rt, move |req| match req.target.as_str() {
+            "/big.html" => MockResp::bytes(200, (*big_html).clone())
+                .with_header("Content-Type", "text/html; charset=utf-8")
+                .with_header("X-Omit-Content-Length", "1"),
+            "/next.txt" => {
+                MockResp::bytes(200, vec![b'b'; 200]).with_header("Content-Type", "text/plain")
+            }
+            _ => MockResp::bytes(404, b"not found".to_vec()),
+        });
+
+        let crawl_cap = u64::try_from(MAX_HTML_CRAWL_BYTES).expect("u64");
+
+        // 1. max_bytes_per_object = 0, max_total_bytes = MAX_HTML_CRAWL_BYTES:
+        //    overflowing HTML (> MAX_HTML_CRAWL_BYTES) has budget_bytes = MAX_HTML_CRAWL_BYTES + 1,
+        //    so it must be skipped by max_total_bytes instead of bypassing with size=0.
+        let plugin_tight = make_plugin(&serde_json::json!({
+            "seed_urls": [format!("http://127.0.0.1:{port}/big.html")],
+            "max_depth": 1,
+            "max_bytes_per_object": 0,
+            "max_total_bytes": crawl_cap
+        }));
+        let mut sink_tight = SizedSink::default();
+        plugin_tight
+            .discover_objects_with_sink(0, None, None, &mut sink_tight)
+            .expect("discover tight");
+        assert!(
+            !sink_tight
+                .items
+                .iter()
+                .any(|(u, _)| u.ends_with("/big.html")),
+            "overflowing HTML without Content-Length must be rejected when max_total_bytes == MAX_HTML_CRAWL_BYTES"
+        );
+
+        // 2. max_bytes_per_object > MAX_HTML_CRAWL_BYTES and max_total_bytes = MAX_HTML_CRAWL_BYTES + 100:
+        //    /big.html fits (budget_bytes = MAX_HTML_CRAWL_BYTES + 1) and is emitted with total_bytes = 0
+        //    (unknown size), while /next.txt (200 bytes) is rejected because remaining budget is only 99 bytes.
+        let plugin_room = make_plugin(&serde_json::json!({
+            "seed_urls": [format!("http://127.0.0.1:{port}/big.html")],
+            "max_depth": 1,
+            "max_bytes_per_object": crawl_cap + 1024,
+            "max_total_bytes": crawl_cap + 100
+        }));
+        let mut sink_room = SizedSink::default();
+        plugin_room
+            .discover_objects_with_sink(0, None, None, &mut sink_room)
+            .expect("discover room");
+        assert_eq!(
+            sink_room.items,
+            vec![(format!("http://127.0.0.1:{port}/big.html"), 0)],
+            "big.html should be emitted with total_bytes=0 (unknown) and exhaust budget before /next.txt"
+        );
+
+        drop(srv_rt);
     }
 
     #[test]

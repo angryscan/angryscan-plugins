@@ -966,7 +966,10 @@ mod tests {
         // Even if backend shutdown fails to evict (contended lock) and a cloned cache Arc is
         // dropped last on a plain OS thread, ManagedClientCache::drop enters Tokio safely!
         let extra_cache_ref = Arc::clone(&backend.cached_client);
+        let guard = extra_cache_ref.slot.try_lock().expect("lock");
         drop(backend);
+        assert!(guard.is_some());
+        drop(guard);
         drop(extra_cache_ref);
         drop(rt);
     }
