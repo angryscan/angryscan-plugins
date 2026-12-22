@@ -1,0 +1,17 @@
+id = "ads-connector-smb"
+version = "0.1.0"
+kind = "connector"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["connector", "file_object", "write_back"]
+description = "Pure-Rust SMB2/SMB3 file/object connector plugin with SMB signing/encryption, reparse-point filtering, random access, and atomic rename write-back."
+
+[connector]
+category = "file_object"
+uri_schemes = ["smb"]
+supports_write_back = true
+supports_cursor_resume = false
+supports_random_access = true
+supports_test_connection = true

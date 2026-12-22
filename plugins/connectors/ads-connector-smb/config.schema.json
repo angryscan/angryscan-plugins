@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["host", "share"],
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "title": "SMB host",
+      "description": "Hostname or IP address of the SMB2/SMB3 server.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "host"
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "default": 445,
+      "title": "SMB port",
+      "description": "TCP port of the SMB server (default: 445).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "port"
+    },
+    "share": {
+      "type": "string",
+      "minLength": 1,
+      "title": "Share name",
+      "description": "SMB share name to connect to.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "share"
+    },
+    "base_path": {
+      "type": "string",
+      "default": "",
+      "title": "Base path",
+      "description": "Optional relative subdirectory inside the share to restrict discovery.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "base-path"
+    },
+    "username": {
+      "type": "string",
+      "default": "",
+      "title": "Username",
+      "description": "SMB authentication username.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "username"
+    },
+    "password": {
+      "type": "string",
+      "default": "",
+      "title": "Password",
+      "description": "SMB authentication password.",
+      "x-ads-widget": "secret",
+      "x-ads-i18n-key": "password"
+    },
+    "domain": {
+      "type": "string",
+      "default": "",
+      "title": "Domain",
+      "description": "Optional Windows/Active Directory domain or workgroup name.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "domain"
+    },
+    "require_signing": {
+      "type": "boolean",
+      "default": true,
+      "title": "Require SMB signing",
+      "description": "Require SMB2/SMB3 message signing for integrity protection.",
+      "x-ads-widget": "boolean",
+      "x-ads-i18n-key": "require-signing"
+    },
+    "require_encryption": {
+      "type": "boolean",
+      "default": false,
+      "title": "Require SMB encryption",
+      "description": "Require SMB3 transport encryption for confidentiality.",
+      "x-ads-widget": "boolean",
+      "x-ads-i18n-key": "require-encryption"
+    },
+    "include_globs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Include globs",
+      "description": "Optional glob patterns for relative share paths to include.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "include-globs"
+    },
+    "exclude_globs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Exclude globs",
+      "description": "Optional glob patterns for relative share paths to exclude.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "exclude-globs"
+    },
+    "max_file_size_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "title": "Maximum file size (bytes)",
+      "description": "Skip files larger than this size in bytes (0 means unlimited).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-file-size-bytes"
+    },
+    "connect_timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 15,
+      "title": "Connect timeout (seconds)",
+      "description": "Maximum seconds allowed to establish the SMB connection.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "connect-timeout-secs"
+    },
+    "io_timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 60,
+      "title": "I/O timeout (seconds)",
+      "description": "Maximum seconds allowed for a single SMB I/O operation.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "io-timeout-secs"
+    }
+  }
+}
