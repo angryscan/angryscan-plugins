@@ -8,7 +8,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  ANGRYSCAN_REF: "main"
+  # TODO(m3c-2): restore to "main" after angryscan#15 merges
+  ANGRYSCAN_REF: "feat/m3c-2-user-dicts-validators-and-tuf"
   PDFIUM_TAG: "chromium/8206"
   PDFIUM_LINUX_X64_URL: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-linux-x64.tgz"
   PDFIUM_LINUX_X64_SHA256: "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89"
@@ -292,6 +293,34 @@ jobs:
             -o "$RUNNER_TEMP/ads-connectors-linux.adsbundle" \
             --generate-key-out "$RUNNER_TEMP/connector-keys" \
             --verify
+
+      - name: Smoke-test TUF static repository generation & verification (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TUF_BUNDLES="$RUNNER_TEMP/tuf-bundles"
+          TUF_KEYS="$RUNNER_TEMP/tuf-keys"
+          TUF_REPO="$RUNNER_TEMP/tuf-repo"
+          rm -rf "$TUF_BUNDLES" "$TUF_KEYS" "$TUF_REPO"
+          mkdir -p "$TUF_BUNDLES"
+          cp "$RUNNER_TEMP/ads-engine-vectorscan-linux.adsbundle" "$TUF_BUNDLES/"
+
+          cargo run -p xtask -- tuf-init \
+            --keys-dir "$TUF_KEYS" \
+            --out-dir "$TUF_REPO"
+
+          cargo run -p xtask -- tuf-build \
+            --keys-dir "$TUF_KEYS" \
+            --bundles-dir "$TUF_BUNDLES" \
+            --out-dir "$TUF_REPO" \
+            --bundle-pubkey "$RUNNER_TEMP/keys/verifying.pub.hex" \
+            --verify
+
+          test -f "$TUF_REPO/metadata/1.root.json"
+          test -f "$TUF_REPO/metadata/timestamp.json"
+          test -f "$TUF_REPO/metadata/1.snapshot.json"
+          test -f "$TUF_REPO/metadata/1.targets.json"
+          compgen -G "$TUF_REPO/targets/*.ads-engine-vectorscan-linux.adsbundle" > /dev/null
 
   macos-engine-plugin:
     name: macOS Engine Plugin (aarch64-apple-darwin)

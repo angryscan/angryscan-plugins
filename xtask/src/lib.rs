@@ -3,6 +3,7 @@
 
 pub mod ner_model;
 pub mod onnxruntime;
+pub mod tuf;
 
 pub use ner_model::{
     COMMERCIAL_ALLOWED_LICENSES, FetchNerModelOptions, FetchNerModelReport, MAX_MODEL_DISK_BYTES,
@@ -14,6 +15,10 @@ pub use onnxruntime::{
     ONNXRUNTIME_TARGETS, ONNXRUNTIME_VERSION, OnnxRuntimeTargetSpec,
     default_onnxruntime_cache_root, default_onnxruntime_target_dir,
     extract_onnxruntime_lib_from_archive, fetch_onnxruntime, onnxruntime_target_spec,
+};
+pub use tuf::{
+    TufBuildOptions, TufBuildReport, TufInitOptions, TufInitReport, parse_or_read_verifying_key,
+    tuf_build, tuf_init,
 };
 
 use std::collections::BTreeSet;
@@ -239,7 +244,7 @@ pub fn write_keypair_to_dir(
     Ok((secret_path, pub_path))
 }
 
-fn write_secret_file(path: &Path, content: &[u8]) -> Result<(), String> {
+pub(crate) fn write_secret_file(path: &Path, content: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
