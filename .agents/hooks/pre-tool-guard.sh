@@ -119,7 +119,7 @@ def is_local_openspec_path(raw_path: str, cwd: str) -> bool:
     return True
 
 
-def is_forbidden_git_add_path(raw_path: str) -> bool:
+def is_forbidden_git_add_path(raw_path: str, cwd: str = "") -> bool:
     cleaned = raw_path.strip().replace("\\", "/")
     if not cleaned:
         return False
@@ -132,6 +132,7 @@ def is_forbidden_git_add_path(raw_path: str) -> bool:
         cleaned = cleaned[2:]
     elif cleaned.startswith(":"):
         cleaned = cleaned[1:]
+    spec_path = cleaned
     cleaned = cleaned.lstrip("/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
@@ -149,7 +150,9 @@ def is_forbidden_git_add_path(raw_path: str) -> bool:
     ):
         return True
     for part in parts:
-        if part in FORBIDDEN_DIR_COMPONENTS or part == "openspec":
+        if part in FORBIDDEN_DIR_COMPONENTS:
+            return True
+        if part == "openspec" and is_local_openspec_path(spec_path, cwd):
             return True
     if parts and parts[-1] in FORBIDDEN_FILENAMES:
         return True
@@ -759,8 +762,10 @@ def check_git_command(
     pipeline: str,
     stage_head: str,
     used_fallback: bool,
+    cwd: str = "",
 ) -> str | None:
     git_configs: dict[str, str] = {}
+    git_cwd = cwd
     i = 0
     while i < len(args):
         tok = args[i]
@@ -769,6 +774,16 @@ def check_git_command(
             if "=" in kv:
                 k, v = kv.split("=", 1)
                 git_configs[k.strip().lower()] = v.strip()
+            i += 2
+            continue
+        if tok == "-C" and i + 1 < len(args):
+            expanded = os.path.expanduser(args[i + 1]).replace("\\", "/")
+            if expanded.startswith("/"):
+                git_cwd = posixpath.normpath(expanded)
+            elif git_cwd:
+                git_cwd = posixpath.normpath(posixpath.join(git_cwd, expanded))
+            else:
+                git_cwd = posixpath.normpath(expanded)
             i += 2
             continue
         if tok in GIT_GLOBAL_VALUE_OPTS:
@@ -800,7 +815,7 @@ def check_git_command(
                 if tok.startswith("-"):
                     j += 1
                     continue
-            if is_forbidden_git_add_path(tok):
+            if is_forbidden_git_add_path(tok, git_cwd):
                 return (
                     f"Do not stage forbidden AI/LLM or openspec/ path with `git add`: {tok!r}."
                 )
@@ -983,7 +998,9 @@ def check_run_command(args: dict, cwd: str) -> str | None:
                 if reason:
                     return reason
             elif cmd_name == "git":
-                reason = check_git_command(rest, env_vars, pipeline, stage_head, used_fallback)
+                reason = check_git_command(
+                    rest, env_vars, pipeline, stage_head, used_fallback, effective_cwd
+                )
                 if reason:
                     return reason
             elif cmd_name == "gh":
