@@ -130,7 +130,7 @@ struct TufBuildArgs {
     /// Optional explicit Unix timestamp in seconds (for deterministic builds/tests).
     #[arg(long)]
     now_unix: Option<u64>,
-    /// Verify the generated repository end-to-end via `FileTufTransport` + `TufClient`.
+    /// Verify the generated repository end-to-end via `FileTufTransport` + `TufClient` in a staged directory before publishing to `--out-dir`.
     #[arg(long)]
     verify: bool,
 }

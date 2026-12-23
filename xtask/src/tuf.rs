@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ads_plugin::registry::{
-    BundleStreamLimits, RegistryTrustStore, verify_adsbundle_file_streaming,
+    BundleStreamLimits, MAX_REGISTRY_INDEX_BYTES, RegistryTrustStore,
+    verify_adsbundle_file_streaming,
 };
 use ads_plugin::tuf::builder::{
     RoleKeys, build_root_metadata, build_snapshot_metadata, build_targets_metadata,
@@ -88,7 +89,7 @@ pub struct TufBuildOptions {
     pub timestamp_expires_days: u64,
     /// Optional explicit Unix timestamp in seconds (defaults to current wall-clock time).
     pub now_unix_secs: Option<u64>,
-    /// Run end-to-end `FileTufTransport` + `TufClient` verification after writing the repository.
+    /// Run end-to-end `FileTufTransport` + `TufClient` verification in a staged directory before publishing to `out_dir`.
     pub verify: bool,
 }
 
@@ -242,6 +243,16 @@ fn ensure_tuf_init_paths_absent(keys_dir: &Path, metadata_dir: &Path) -> Result<
     Ok(())
 }
 
+fn remove_if_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::remove_file(path)
+            .map_err(|err| format!("failed to remove symlink '{}': {err}", path.display())),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to inspect '{}': {err}", path.display())),
+    }
+}
+
 fn remove_stale_root_metadata(metadata_dir: &Path) -> Result<(), String> {
     for entry in fs::read_dir(metadata_dir)
         .map_err(|err| format!("failed to read '{}': {err}", metadata_dir.display()))?
@@ -327,6 +338,10 @@ pub fn tuf_init(opts: &TufInitOptions) -> Result<TufInitReport, String> {
     ] {
         let secret_path = opts.keys_dir.join(format!("{role}.key.hex"));
         let pub_path = opts.keys_dir.join(format!("{role}.pub.hex"));
+        if opts.force {
+            remove_if_symlink(&secret_path)?;
+            remove_if_symlink(&pub_path)?;
+        }
         write_secret_file(
             &secret_path,
             format!("{}\n", kp.signing_key_hex()).as_bytes(),
@@ -359,6 +374,7 @@ pub fn tuf_init(opts: &TufInitOptions) -> Result<TufInitReport, String> {
 
 struct LoadedRoots {
     versions: Vec<(u64, Vec<u8>)>,
+    roots_to_write: Vec<(u64, Vec<u8>)>,
     latest: RootMetadata,
 }
 
@@ -433,27 +449,11 @@ fn validate_root_version_sequence(
     Ok(())
 }
 
-fn load_root_versions(out_dir: &Path, explicit_root: Option<&Path>) -> Result<LoadedRoots, String> {
-    if let Some(root_path) = explicit_root {
-        let bytes = read_root_file_bounded(root_path)?;
-        let root_meta = verify_bootstrap_root(&bytes, &RegistryTrustStore::empty(), None, true)
-            .map_err(|err| format!("invalid root metadata '{}': {err}", root_path.display()))?;
-        return Ok(LoadedRoots {
-            versions: vec![(root_meta.version, bytes)],
-            latest: root_meta,
-        });
-    }
-
-    let metadata_dir = out_dir.join("metadata");
-    if !metadata_dir.is_dir() {
-        return Err(format!(
-            "TUF metadata directory '{}' does not exist; run `xtask tuf-init` first or pass `--root <FILE>`",
-            metadata_dir.display()
-        ));
-    }
-
+fn load_existing_root_versions(
+    metadata_dir: &Path,
+) -> Result<Vec<(u64, Vec<u8>, RootMetadata)>, String> {
     let mut versions: Vec<(u64, Vec<u8>, RootMetadata)> = Vec::new();
-    for entry in fs::read_dir(&metadata_dir)
+    for entry in fs::read_dir(metadata_dir)
         .map_err(|err| format!("failed to read '{}': {err}", metadata_dir.display()))?
     {
         let entry = entry.map_err(|err| format!("failed to read metadata entry: {err}"))?;
@@ -461,7 +461,7 @@ fn load_root_versions(out_dir: &Path, explicit_root: Option<&Path>) -> Result<Lo
         let Some(name) = name_os.to_str() else {
             continue;
         };
-        let Some(ver) = parse_canonical_root_version(name, &metadata_dir)? else {
+        let Some(ver) = parse_canonical_root_version(name, metadata_dir)? else {
             continue;
         };
         let file_type = entry
@@ -489,8 +489,81 @@ fn load_root_versions(out_dir: &Path, explicit_root: Option<&Path>) -> Result<Lo
         }
         versions.push((ver, bytes, meta));
     }
-
     versions.sort_by_key(|(ver, _, _)| *ver);
+    Ok(versions)
+}
+
+fn load_root_versions(out_dir: &Path, explicit_root: Option<&Path>) -> Result<LoadedRoots, String> {
+    let metadata_dir = out_dir.join("metadata");
+
+    if let Some(root_path) = explicit_root {
+        let bytes = read_root_file_bounded(root_path)?;
+        let root_meta = verify_bootstrap_root(&bytes, &RegistryTrustStore::empty(), None, true)
+            .map_err(|err| format!("invalid root metadata '{}': {err}", root_path.display()))?;
+
+        if metadata_dir.exists() && !metadata_dir.is_dir() {
+            return Err(format!(
+                "TUF metadata path '{}' exists and is not a directory",
+                metadata_dir.display()
+            ));
+        }
+
+        let mut merged: Vec<(u64, Vec<u8>, RootMetadata)> = Vec::new();
+        let mut already_present = false;
+        if metadata_dir.is_dir() {
+            for (ver, existing_bytes, existing_meta) in load_existing_root_versions(&metadata_dir)?
+            {
+                if ver > root_meta.version {
+                    return Err(format!(
+                        "explicit --root '{}' (version {}) is older than existing root metadata version {} in '{}'",
+                        root_path.display(),
+                        root_meta.version,
+                        ver,
+                        metadata_dir.display()
+                    ));
+                }
+                if ver == root_meta.version {
+                    if existing_bytes != bytes {
+                        return Err(format!(
+                            "explicit --root '{}' (version {}) conflicts with existing '{}'",
+                            root_path.display(),
+                            ver,
+                            metadata_dir.join(format!("{ver}.root.json")).display()
+                        ));
+                    }
+                    already_present = true;
+                } else {
+                    merged.push((ver, existing_bytes, existing_meta));
+                }
+            }
+        }
+
+        merged.push((root_meta.version, bytes.clone(), root_meta.clone()));
+        merged.sort_by_key(|(ver, _, _)| *ver);
+        validate_root_version_sequence(&merged, &metadata_dir)?;
+
+        let versions = merged.into_iter().map(|(ver, raw, _)| (ver, raw)).collect();
+        let roots_to_write = if already_present {
+            Vec::new()
+        } else {
+            vec![(root_meta.version, bytes)]
+        };
+
+        return Ok(LoadedRoots {
+            versions,
+            roots_to_write,
+            latest: root_meta,
+        });
+    }
+
+    if !metadata_dir.is_dir() {
+        return Err(format!(
+            "TUF metadata directory '{}' does not exist; run `xtask tuf-init` first or pass `--root <FILE>`",
+            metadata_dir.display()
+        ));
+    }
+
+    let versions = load_existing_root_versions(&metadata_dir)?;
     validate_root_version_sequence(&versions, &metadata_dir)?;
 
     let latest = versions
@@ -504,6 +577,7 @@ fn load_root_versions(out_dir: &Path, explicit_root: Option<&Path>) -> Result<Lo
 
     Ok(LoadedRoots {
         versions: raw_versions,
+        roots_to_write: Vec::new(),
         latest,
     })
 }
@@ -583,7 +657,26 @@ fn discover_bundles(bundles_dir: &Path) -> Result<Vec<(String, PathBuf)>, String
     Ok(bundles)
 }
 
-fn copy_and_hash_streaming(src: &Path, dst: &Path) -> Result<(String, u64), String> {
+fn max_bundle_archive_bytes(limits: &BundleStreamLimits) -> u64 {
+    const TAR_ENTRY_OVERHEAD_BYTES: u64 = 2048;
+    const TAR_EOF_BYTES: u64 = 1024;
+    const INDEX_SIG_BYTES: u64 = 64;
+    let max_index =
+        u64::try_from(limits.max_index_bytes.min(MAX_REGISTRY_INDEX_BYTES)).unwrap_or(u64::MAX);
+    let max_entries = u64::try_from(limits.max_entries).unwrap_or(u64::MAX);
+    limits
+        .max_total_bytes
+        .saturating_add(max_index)
+        .saturating_add(INDEX_SIG_BYTES)
+        .saturating_add(max_entries.saturating_mul(TAR_ENTRY_OVERHEAD_BYTES))
+        .saturating_add(TAR_EOF_BYTES)
+}
+
+fn copy_and_hash_streaming(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> Result<(String, u64), String> {
     let mut reader = File::open(src)
         .map_err(|err| format!("failed to open '{}' for staging: {err}", src.display()))?;
     let mut writer = File::create(dst)
@@ -603,11 +696,20 @@ fn copy_and_hash_streaming(src: &Path, dst: &Path) -> Result<(String, u64), Stri
                 ));
             }
         };
+        let chunk_len = u64::try_from(n).unwrap_or(u64::MAX);
+        let next_total = total.saturating_add(chunk_len);
+        if next_total > max_bytes {
+            return Err(format!(
+                "bundle '{}' exceeds maximum allowed archive size of {} bytes",
+                src.display(),
+                max_bytes
+            ));
+        }
         writer
             .write_all(&buf[..n])
             .map_err(|err| format!("failed writing staged file '{}': {err}", dst.display()))?;
         hasher.update(&buf[..n]);
-        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        total = next_total;
     }
     writer
         .flush()
@@ -635,13 +737,15 @@ fn collect_verified_targets(
     let staged_dir =
         TempDir::new().map_err(|err| format!("failed to create bundle staging temp dir: {err}"))?;
     let limits = BundleStreamLimits::default();
+    let max_bundle_bytes = max_bundle_archive_bytes(&limits);
 
     let mut meta_map = BTreeMap::new();
     let mut staged: Vec<StagedTarget> = Vec::with_capacity(bundle_files.len());
 
     for (idx, (target_name, bundle_path)) in bundle_files.iter().enumerate() {
         let staged_path = staged_dir.path().join(format!("bundle-{idx}.adsbundle"));
-        let (sha256_hex, size_bytes) = copy_and_hash_streaming(bundle_path, &staged_path)?;
+        let (sha256_hex, size_bytes) =
+            copy_and_hash_streaming(bundle_path, &staged_path, max_bundle_bytes)?;
 
         // Per-iteration TempDir ensures unpacked bundle contents are reclaimed immediately.
         let extract_tmp = TempDir::new()
@@ -908,6 +1012,11 @@ pub fn tuf_build(opts: &TufBuildOptions) -> Result<TufBuildReport, String> {
         .iter()
         .map(|(ver, bytes)| (*ver, bytes.as_slice()))
         .collect();
+    let roots_to_write_slices: Vec<(u64, &[u8])> = roots
+        .roots_to_write
+        .iter()
+        .map(|(ver, bytes)| (*ver, bytes.as_slice()))
+        .collect();
     let target_names: Vec<String> = verified_targets
         .staged
         .iter()
@@ -936,7 +1045,7 @@ pub fn tuf_build(opts: &TufBuildOptions) -> Result<TufBuildReport, String> {
     write_repo_with_staged_targets(
         &opts.out_dir,
         consistent_snapshot,
-        &root_version_slices,
+        &roots_to_write_slices,
         &timestamp_bytes,
         opts.version,
         &snapshot_bytes,
@@ -1803,7 +1912,7 @@ requires_random_access = false
         let keys_dir = tmp.path().join("keys");
         let repo_dir = tmp.path().join("repo");
         tuf_init(&TufInitOptions {
-            keys_dir,
+            keys_dir: keys_dir.clone(),
             out_dir: repo_dir.clone(),
             expires_days: 365,
             consistent_snapshot: true,
@@ -1825,15 +1934,39 @@ requires_random_access = false
         );
         fs::remove_file(repo_dir.join("metadata/01.root.json")).expect("rm 01.root");
 
-        // Version gap: 1.root.json + 3.root.json
-        fs::write(repo_dir.join("metadata/3.root.json"), &root_1_bytes).expect("write 3.root");
+        // Version gap: 1.root.json + genuine version=3 3.root.json
+        let root_sk = load_role_signing_key(&keys_dir, "root").expect("root sk");
+        let timestamp_sk = load_role_signing_key(&keys_dir, "timestamp").expect("timestamp sk");
+        let snapshot_sk = load_role_signing_key(&keys_dir, "snapshot").expect("snapshot sk");
+        let targets_sk = load_role_signing_key(&keys_dir, "targets").expect("targets sk");
+        let root_3_meta = build_root_metadata(
+            3,
+            TEST_NOW_UNIX + 730 * SECONDS_PER_DAY,
+            true,
+            RoleKeys {
+                keys: &[&root_sk],
+                threshold: 1,
+            },
+            RoleKeys {
+                keys: &[&timestamp_sk],
+                threshold: 1,
+            },
+            RoleKeys {
+                keys: &[&snapshot_sk],
+                threshold: 1,
+            },
+            RoleKeys {
+                keys: &[&targets_sk],
+                threshold: 1,
+            },
+        )
+        .expect("build version=3 root");
+        let root_3_bytes = sign_metadata(root_3_meta, &[&root_sk]).expect("sign v3");
+        fs::write(repo_dir.join("metadata/3.root.json"), &root_3_bytes).expect("write 3.root");
         let err = load_root_versions(&repo_dir, None)
             .err()
             .expect("must reject gap 1 -> 3");
-        assert!(
-            err.contains("gap") || err.contains("expected"),
-            "got: {err}"
-        );
+        assert!(err.contains("gap"), "expected gap error, got: {err}");
         fs::remove_file(repo_dir.join("metadata/3.root.json")).expect("rm 3.root");
 
         // Oversized root (> MAX_ROOT_BYTES)
@@ -2032,5 +2165,449 @@ requires_random_access = false
             err.contains("symlink"),
             "expected symlink error, got: {err}"
         );
+    }
+
+    fn build_signed_root(
+        version: u64,
+        root_keys: &[&SigningKey],
+        signers: &[&SigningKey],
+        timestamp_sk: &SigningKey,
+        snapshot_sk: &SigningKey,
+        targets_sk: &SigningKey,
+    ) -> Vec<u8> {
+        let meta = build_root_metadata(
+            version,
+            TEST_NOW_UNIX + 730 * SECONDS_PER_DAY,
+            true,
+            RoleKeys {
+                keys: root_keys,
+                threshold: 1,
+            },
+            RoleKeys {
+                keys: &[timestamp_sk],
+                threshold: 1,
+            },
+            RoleKeys {
+                keys: &[snapshot_sk],
+                threshold: 1,
+            },
+            RoleKeys {
+                keys: &[targets_sk],
+                threshold: 1,
+            },
+        )
+        .expect("build root metadata");
+        sign_metadata(meta, signers).expect("sign root metadata")
+    }
+
+    #[test]
+    fn tuf_build_explicit_root_into_empty_out_dir_succeeds() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bundle_kp = generate_keypair().expect("bundle keygen");
+        let (_bundle_path, bundle_pubkey) = create_signed_test_bundle(
+            tmp.path(),
+            "ads-extractor-tuf-smoke.adsbundle",
+            bundle_kp.signing_key_bytes,
+        );
+
+        let keys_dir = tmp.path().join("keys");
+        let init_repo = tmp.path().join("init-repo");
+        tuf_init(&TufInitOptions {
+            keys_dir: keys_dir.clone(),
+            out_dir: init_repo.clone(),
+            expires_days: 365,
+            consistent_snapshot: true,
+            force: false,
+            now_unix_secs: Some(TEST_NOW_UNIX),
+        })
+        .expect("tuf_init");
+
+        let explicit_root = tmp.path().join("external-1.root.json");
+        fs::copy(init_repo.join("metadata/1.root.json"), &explicit_root).expect("copy root");
+
+        let fresh_out_dir = tmp.path().join("fresh-out");
+        let report = tuf_build(&TufBuildOptions {
+            keys_dir,
+            bundles_dir: tmp.path().join("bundles"),
+            out_dir: fresh_out_dir.clone(),
+            root_path: Some(explicit_root),
+            bundle_pubkeys: vec![hex::encode(bundle_pubkey)],
+            version: 1,
+            targets_expires_days: 90,
+            snapshot_expires_days: 30,
+            timestamp_expires_days: 7,
+            now_unix_secs: Some(TEST_NOW_UNIX),
+            verify: true,
+        })
+        .expect("tuf_build with explicit root into empty out_dir must succeed");
+
+        assert!(report.verified);
+        assert!(fresh_out_dir.join("metadata/1.root.json").is_file());
+        assert_client_installs_smoke_bundle(&fresh_out_dir, &bundle_pubkey, tmp.path());
+    }
+
+    fn explicit_root_build_opts(
+        keys_dir: &Path,
+        bundles_dir: &Path,
+        out_dir: &Path,
+        root_path: PathBuf,
+        bundle_pubkey: &[u8; 32],
+        version: u64,
+    ) -> TufBuildOptions {
+        TufBuildOptions {
+            keys_dir: keys_dir.to_path_buf(),
+            bundles_dir: bundles_dir.to_path_buf(),
+            out_dir: out_dir.to_path_buf(),
+            root_path: Some(root_path),
+            bundle_pubkeys: vec![hex::encode(bundle_pubkey)],
+            version,
+            targets_expires_days: 90,
+            snapshot_expires_days: 30,
+            timestamp_expires_days: 7,
+            now_unix_secs: Some(TEST_NOW_UNIX),
+            verify: true,
+        }
+    }
+
+    #[test]
+    fn tuf_build_explicit_root_validates_rotation_chain() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bundle_kp = generate_keypair().expect("bundle keygen");
+        let (_bundle_path, bundle_pubkey) = create_signed_test_bundle(
+            tmp.path(),
+            "ads-extractor-tuf-smoke.adsbundle",
+            bundle_kp.signing_key_bytes,
+        );
+
+        let keys_dir = tmp.path().join("keys");
+        let repo_dir = tmp.path().join("repo");
+        let bundles_dir = tmp.path().join("bundles");
+        tuf_init(&TufInitOptions {
+            keys_dir: keys_dir.clone(),
+            out_dir: repo_dir.clone(),
+            expires_days: 365,
+            consistent_snapshot: true,
+            force: false,
+            now_unix_secs: Some(TEST_NOW_UNIX),
+        })
+        .expect("tuf_init");
+
+        let root_sk_v1 = load_role_signing_key(&keys_dir, "root").expect("root v1");
+        let timestamp_sk = load_role_signing_key(&keys_dir, "timestamp").expect("timestamp");
+        let snapshot_sk = load_role_signing_key(&keys_dir, "snapshot").expect("snapshot");
+        let targets_sk = load_role_signing_key(&keys_dir, "targets").expect("targets");
+        let root_kp_v2 = generate_keypair().expect("root v2 keygen");
+        let root_sk_v2 = SigningKey::from_bytes(&root_kp_v2.signing_key_bytes);
+
+        // Broken/unsigned rotation 1 -> 2 (signed only by new key, not v1's root key).
+        let broken_v2_path = tmp.path().join("broken-2.root.json");
+        let broken_v2 = build_signed_root(
+            2,
+            &[&root_sk_v2],
+            &[&root_sk_v2],
+            &timestamp_sk,
+            &snapshot_sk,
+            &targets_sk,
+        );
+        fs::write(&broken_v2_path, broken_v2).expect("write broken v2");
+        let err = tuf_build(&explicit_root_build_opts(
+            &keys_dir,
+            &bundles_dir,
+            &repo_dir,
+            broken_v2_path,
+            &bundle_pubkey,
+            1,
+        ))
+        .expect_err("must reject broken rotation via --root");
+        assert_ne!(err, "");
+        assert!(
+            !repo_dir.join("metadata/2.root.json").exists(),
+            "2.root.json must not be written when rotation fails"
+        );
+        assert!(!repo_dir.join("metadata/timestamp.json").exists());
+
+        // Valid signed rotation 1 -> 2 succeeds with verify=true, writes 2.root.json, keeps 1.root.json.
+        let valid_v2_path = tmp.path().join("valid-2.root.json");
+        let valid_v2 = build_signed_root(
+            2,
+            &[&root_sk_v2],
+            &[&root_sk_v1, &root_sk_v2],
+            &timestamp_sk,
+            &snapshot_sk,
+            &targets_sk,
+        );
+        fs::write(&valid_v2_path, &valid_v2).expect("write valid v2");
+        let report = tuf_build(&explicit_root_build_opts(
+            &keys_dir,
+            &bundles_dir,
+            &repo_dir,
+            valid_v2_path,
+            &bundle_pubkey,
+            1,
+        ))
+        .expect("valid signed rotation 1 -> 2 via --root must succeed");
+        assert!(report.verified);
+        assert!(repo_dir.join("metadata/1.root.json").is_file());
+        assert_eq!(
+            fs::read(repo_dir.join("metadata/2.root.json")).expect("read written 2.root.json"),
+            valid_v2
+        );
+        assert_client_installs_smoke_bundle(&repo_dir, &bundle_pubkey, tmp.path());
+    }
+
+    #[test]
+    fn tuf_build_explicit_root_rejects_gap_downgrade_and_conflict() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bundle_kp = generate_keypair().expect("bundle keygen");
+        let (_bundle_path, bundle_pubkey) = create_signed_test_bundle(
+            tmp.path(),
+            "ads-extractor-tuf-smoke.adsbundle",
+            bundle_kp.signing_key_bytes,
+        );
+
+        let keys_dir = tmp.path().join("keys");
+        let repo_dir = tmp.path().join("repo");
+        let bundles_dir = tmp.path().join("bundles");
+        tuf_init(&TufInitOptions {
+            keys_dir: keys_dir.clone(),
+            out_dir: repo_dir.clone(),
+            expires_days: 365,
+            consistent_snapshot: true,
+            force: false,
+            now_unix_secs: Some(TEST_NOW_UNIX),
+        })
+        .expect("tuf_init");
+
+        let root_sk_v1 = load_role_signing_key(&keys_dir, "root").expect("root v1");
+        let timestamp_sk = load_role_signing_key(&keys_dir, "timestamp").expect("timestamp");
+        let snapshot_sk = load_role_signing_key(&keys_dir, "snapshot").expect("snapshot");
+        let targets_sk = load_role_signing_key(&keys_dir, "targets").expect("targets");
+
+        let build = |root_path: PathBuf, ver: u64| {
+            tuf_build(&explicit_root_build_opts(
+                &keys_dir,
+                &bundles_dir,
+                &repo_dir,
+                root_path,
+                &bundle_pubkey,
+                ver,
+            ))
+        };
+
+        // 1. Version gap: --root 3.root.json when only 1.root.json exists.
+        let gap_v3_path = tmp.path().join("gap-3.root.json");
+        let gap_v3 = build_signed_root(
+            3,
+            &[&root_sk_v1],
+            &[&root_sk_v1],
+            &timestamp_sk,
+            &snapshot_sk,
+            &targets_sk,
+        );
+        fs::write(&gap_v3_path, gap_v3).expect("write gap v3");
+        let err = build(gap_v3_path, 1).expect_err("must reject version gap via --root");
+        assert!(err.contains("gap"), "expected gap error, got: {err}");
+        assert!(!repo_dir.join("metadata/3.root.json").exists());
+        assert!(!repo_dir.join("metadata/timestamp.json").exists());
+
+        // 2. Conflicting same-version: --root with different bytes for 1.root.json.
+        let conflict_v1_path = tmp.path().join("conflict-1.root.json");
+        let conflict_v1 = build_signed_root(
+            1,
+            &[&root_sk_v1],
+            &[&root_sk_v1],
+            &timestamp_sk,
+            &snapshot_sk,
+            &targets_sk,
+        );
+        let orig_v1_bytes = fs::read(repo_dir.join("metadata/1.root.json")).expect("read orig v1");
+        assert_ne!(orig_v1_bytes, conflict_v1, "test requires different bytes");
+        fs::write(&conflict_v1_path, conflict_v1).expect("write conflict v1");
+        let err =
+            build(conflict_v1_path, 1).expect_err("must reject conflicting same-version --root");
+        assert!(
+            err.contains("conflict"),
+            "expected conflict error, got: {err}"
+        );
+        assert_eq!(
+            fs::read(repo_dir.join("metadata/1.root.json")).expect("read v1 after conflict"),
+            orig_v1_bytes
+        );
+        assert!(!repo_dir.join("metadata/timestamp.json").exists());
+
+        // 3. Downgrade: --root 1.root.json when 1.root.json + 2.root.json exist.
+        let valid_v2 = build_signed_root(
+            2,
+            &[&root_sk_v1],
+            &[&root_sk_v1],
+            &timestamp_sk,
+            &snapshot_sk,
+            &targets_sk,
+        );
+        fs::write(repo_dir.join("metadata/2.root.json"), valid_v2).expect("write 2.root.json");
+        let downgrade_v1_path = tmp.path().join("downgrade-1.root.json");
+        fs::write(&downgrade_v1_path, &orig_v1_bytes).expect("write downgrade v1");
+        let err = build(downgrade_v1_path, 2)
+            .expect_err("must reject downgrade --root 1.root.json when 2.root.json exists");
+        assert!(
+            err.contains("older") || err.contains("downgrade"),
+            "expected downgrade error, got: {err}"
+        );
+        assert!(
+            !repo_dir.join("metadata/timestamp.json").exists(),
+            "out_dir must not be modified on downgrade rejection"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tuf_build_preserves_read_only_existing_root_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let bundle_kp = generate_keypair().expect("bundle keygen");
+        let (_bundle_path, bundle_pubkey) = create_signed_test_bundle(
+            tmp.path(),
+            "ads-extractor-tuf-smoke.adsbundle",
+            bundle_kp.signing_key_bytes,
+        );
+
+        let keys_dir = tmp.path().join("keys");
+        let repo_dir = tmp.path().join("repo");
+        tuf_init(&TufInitOptions {
+            keys_dir: keys_dir.clone(),
+            out_dir: repo_dir.clone(),
+            expires_days: 365,
+            consistent_snapshot: true,
+            force: false,
+            now_unix_secs: Some(TEST_NOW_UNIX),
+        })
+        .expect("tuf_init");
+
+        let root_path = repo_dir.join("metadata/1.root.json");
+        fs::set_permissions(&root_path, fs::Permissions::from_mode(0o444))
+            .expect("chmod 0444 1.root.json");
+
+        let report = tuf_build(&TufBuildOptions {
+            keys_dir,
+            bundles_dir: tmp.path().join("bundles"),
+            out_dir: repo_dir.clone(),
+            root_path: None,
+            bundle_pubkeys: vec![hex::encode(bundle_pubkey)],
+            version: 1,
+            targets_expires_days: 90,
+            snapshot_expires_days: 30,
+            timestamp_expires_days: 7,
+            now_unix_secs: Some(TEST_NOW_UNIX),
+            verify: true,
+        })
+        .expect("tuf_build with 0444 1.root.json must succeed");
+        assert!(report.verified);
+
+        let mode = fs::metadata(&root_path)
+            .expect("stat 1.root.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o444, "1.root.json permissions must be preserved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tuf_init_force_replaces_role_key_symlinks_without_modifying_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let keys_dir = tmp.path().join("keys");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&keys_dir).expect("mkdir keys");
+
+        let secret_target = tmp.path().join("outside-secret.txt");
+        let pub_target = tmp.path().join("outside-pub.txt");
+        fs::write(&secret_target, b"DO-NOT-TOUCH-SECRET").expect("write secret target");
+        fs::write(&pub_target, b"DO-NOT-TOUCH-PUB").expect("write pub target");
+        fs::set_permissions(&secret_target, fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644 secret target");
+        fs::set_permissions(&pub_target, fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644 pub target");
+
+        let secret_link = keys_dir.join("root.key.hex");
+        let pub_link = keys_dir.join("root.pub.hex");
+        std::os::unix::fs::symlink(&secret_target, &secret_link).expect("symlink secret");
+        std::os::unix::fs::symlink(&pub_target, &pub_link).expect("symlink pub");
+
+        tuf_init(&TufInitOptions {
+            keys_dir,
+            out_dir: repo_dir,
+            expires_days: 365,
+            consistent_snapshot: true,
+            force: true,
+            now_unix_secs: Some(TEST_NOW_UNIX),
+        })
+        .expect("tuf_init --force must succeed");
+
+        assert!(
+            !fs::symlink_metadata(&secret_link)
+                .expect("lstat secret")
+                .file_type()
+                .is_symlink(),
+            "root.key.hex must be replaced with a regular file"
+        );
+        assert!(
+            !fs::symlink_metadata(&pub_link)
+                .expect("lstat pub")
+                .file_type()
+                .is_symlink(),
+            "root.pub.hex must be replaced with a regular file"
+        );
+        assert_eq!(
+            fs::read(&secret_target).expect("read secret target"),
+            b"DO-NOT-TOUCH-SECRET",
+            "symlink target for root.key.hex must remain unmodified"
+        );
+        assert_eq!(
+            fs::read(&pub_target).expect("read pub target"),
+            b"DO-NOT-TOUCH-PUB",
+            "symlink target for root.pub.hex must remain unmodified"
+        );
+        let secret_target_mode = fs::metadata(&secret_target)
+            .expect("stat secret target")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            secret_target_mode, 0o644,
+            "symlink target permissions must remain unmodified"
+        );
+    }
+
+    #[test]
+    fn copy_and_hash_streaming_rejects_oversized_input_without_writing_past_limit() {
+        let tmp = TempDir::new().expect("tempdir");
+        let src = tmp.path().join("big.adsbundle");
+        let dst = tmp.path().join("staged.adsbundle");
+        let limit: u64 = 1024;
+        let payload = vec![0xABu8; 2048];
+        fs::write(&src, &payload).expect("write src");
+
+        let err = copy_and_hash_streaming(&src, &dst, limit)
+            .expect_err("must reject input exceeding max_bytes");
+        assert!(
+            err.contains("exceeds maximum allowed archive size"),
+            "expected size cap error, got: {err}"
+        );
+        let written_len = fs::metadata(&dst).expect("stat dst").len();
+        assert!(
+            written_len <= limit,
+            "must not write bytes past max_bytes ({limit}), wrote {written_len}"
+        );
+
+        // Exact limit succeeds.
+        let exact_src = tmp.path().join("exact.adsbundle");
+        let exact_dst = tmp.path().join("exact-staged.adsbundle");
+        fs::write(&exact_src, &payload[..1024]).expect("write exact src");
+        let (_hash, total) = copy_and_hash_streaming(&exact_src, &exact_dst, limit)
+            .expect("input at exact limit must succeed");
+        assert_eq!(total, limit);
     }
 }
