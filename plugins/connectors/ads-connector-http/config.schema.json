@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["seed_urls"],
+  "properties": {
+    "seed_urls": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "title": "Seed URLs",
+      "description": "One or more HTTP(S) URLs to scan (without embedded credentials).",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "seed-urls"
+    },
+    "auth_mode": {
+      "type": "string",
+      "enum": ["none", "basic", "bearer"],
+      "default": "none",
+      "title": "Authentication mode",
+      "description": "HTTP authentication scheme: none, basic, or bearer.",
+      "x-ads-widget": "select",
+      "x-ads-i18n-key": "auth-mode"
+    },
+    "username": {
+      "type": "string",
+      "default": "",
+      "title": "Username",
+      "description": "HTTP Basic authentication username (used when auth_mode is basic).",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "username"
+    },
+    "password": {
+      "type": "string",
+      "default": "",
+      "title": "Password",
+      "description": "HTTP Basic authentication password (used when auth_mode is basic).",
+      "x-ads-widget": "secret",
+      "x-ads-i18n-key": "password"
+    },
+    "bearer_token": {
+      "type": "string",
+      "default": "",
+      "title": "Bearer token",
+      "description": "HTTP Bearer token (used when auth_mode is bearer).",
+      "x-ads-widget": "secret",
+      "x-ads-i18n-key": "bearer-token"
+    },
+    "custom_headers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "title": "Custom HTTP headers",
+      "description": "Optional additional HTTP headers sent to same-origin targets (stripped on cross-origin redirects).",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "custom-headers"
+    },
+    "max_depth": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 16,
+      "default": 0,
+      "title": "Maximum crawl depth",
+      "description": "HTML link crawl depth (0 scans only seed_urls without following links).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-depth"
+    },
+    "max_pages": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000,
+      "default": 100,
+      "title": "Maximum pages",
+      "description": "Maximum number of HTTP resources visited during discovery.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-pages"
+    },
+    "max_bytes_per_object": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "title": "Maximum bytes per object",
+      "description": "Maximum size in bytes per scanned object (0 means unlimited).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-bytes-per-object"
+    },
+    "max_total_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "title": "Maximum total bytes",
+      "description": "Maximum cumulative bytes discovered/crawled across all objects (0 means unlimited).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-total-bytes"
+    },
+    "rate_limit_rps": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000,
+      "default": 0,
+      "title": "Rate limit (requests/sec)",
+      "description": "Maximum HTTP requests per second during discovery (0 means unlimited).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "rate-limit-rps"
+    },
+    "include_globs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Include globs",
+      "description": "Optional glob patterns for URL paths to include.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "include-globs"
+    },
+    "exclude_globs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Exclude globs",
+      "description": "Optional glob patterns for URL paths to exclude.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "exclude-globs"
+    },
+    "ca_cert_pem": {
+      "type": "string",
+      "title": "Custom CA certificate (PEM)",
+      "description": "Optional PEM-encoded custom root CA certificate chain for HTTPS verification.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "ca-cert-pem"
+    },
+    "tls_insecure_skip_verify": {
+      "type": "boolean",
+      "default": false,
+      "title": "Skip TLS certificate verification",
+      "description": "Disable TLS server certificate verification (insecure; use only in controlled test environments).",
+      "x-ads-widget": "boolean",
+      "x-ads-i18n-key": "tls-insecure-skip-verify"
+    },
+    "connect_timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 15,
+      "title": "Connect timeout (seconds)",
+      "description": "Maximum seconds allowed to establish a TCP/TLS connection.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "connect-timeout-secs"
+    },
+    "request_timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 60,
+      "title": "Request timeout (seconds)",
+      "description": "Maximum seconds allowed for a single HTTP request.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "request-timeout-secs"
+    }
+  }
+}

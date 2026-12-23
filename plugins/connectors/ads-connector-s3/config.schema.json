@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["bucket", "access_key_id", "secret_access_key"],
+  "properties": {
+    "bucket": {
+      "type": "string",
+      "minLength": 1,
+      "title": "Bucket",
+      "description": "Target S3 bucket name.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "bucket"
+    },
+    "region": {
+      "type": "string",
+      "minLength": 1,
+      "default": "us-east-1",
+      "title": "Region",
+      "description": "AWS region used for SigV4 request signing.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "region"
+    },
+    "endpoint": {
+      "type": "string",
+      "title": "Endpoint URL",
+      "description": "Optional custom S3-compatible endpoint URL (for example, https://minio.internal:9000).",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "endpoint"
+    },
+    "access_key_id": {
+      "type": "string",
+      "minLength": 1,
+      "title": "Access key ID",
+      "description": "AWS or S3-compatible access key identifier.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "access-key-id"
+    },
+    "secret_access_key": {
+      "type": "string",
+      "minLength": 1,
+      "title": "Secret access key",
+      "description": "AWS or S3-compatible secret access key.",
+      "x-ads-widget": "secret",
+      "x-ads-i18n-key": "secret-access-key"
+    },
+    "session_token": {
+      "type": "string",
+      "title": "STS session token",
+      "description": "Optional temporary AWS STS session token.",
+      "x-ads-widget": "secret",
+      "x-ads-i18n-key": "session-token"
+    },
+    "prefix": {
+      "type": "string",
+      "default": "",
+      "title": "Key prefix",
+      "description": "Optional object key prefix restricting discovery to a subtree.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "prefix"
+    },
+    "addressing_style": {
+      "type": "string",
+      "enum": ["path", "virtual_hosted"],
+      "default": "path",
+      "title": "Addressing style",
+      "description": "Bucket addressing style: path-style or virtual-hosted-style.",
+      "x-ads-widget": "select",
+      "x-ads-i18n-key": "addressing-style"
+    },
+    "include_globs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Include globs",
+      "description": "Optional glob patterns for object keys to include.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "include-globs"
+    },
+    "exclude_globs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Exclude globs",
+      "description": "Optional glob patterns for object keys to exclude.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "exclude-globs"
+    },
+    "max_file_size_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "title": "Maximum object size (bytes)",
+      "description": "Skip objects larger than this size in bytes (0 means unlimited).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-file-size-bytes"
+    },
+    "ca_cert_pem": {
+      "type": "string",
+      "title": "Custom CA certificate (PEM)",
+      "description": "Optional PEM-encoded custom root CA certificate chain for HTTPS verification.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "ca-cert-pem"
+    },
+    "tls_insecure_skip_verify": {
+      "type": "boolean",
+      "default": false,
+      "title": "Skip TLS certificate verification",
+      "description": "Disable TLS server certificate verification (insecure; use only in controlled test environments).",
+      "x-ads-widget": "boolean",
+      "x-ads-i18n-key": "tls-insecure-skip-verify"
+    },
+    "timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 60,
+      "title": "Request timeout (seconds)",
+      "description": "Maximum seconds allowed for a single S3 HTTP request.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "timeout-secs"
+    }
+  }
+}

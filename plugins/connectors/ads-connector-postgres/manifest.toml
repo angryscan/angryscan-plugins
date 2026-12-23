@@ -1,0 +1,17 @@
+id = "ads-connector-postgres"
+version = "0.1.0"
+kind = "connector"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["connector", "tabular"]
+description = "Read-only PostgreSQL and Amazon Redshift tabular connector plugin with keyset/ctid cursor resume and FastScan pushdown."
+
+[connector]
+category = "tabular"
+uri_schemes = ["postgres", "postgresql", "redshift"]
+supports_write_back = false
+supports_cursor_resume = true
+supports_random_access = false
+supports_test_connection = true

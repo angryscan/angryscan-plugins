@@ -1,0 +1,17 @@
+id = "ads-connector-webdav"
+version = "0.1.0"
+kind = "connector"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["connector", "file_object", "write_back"]
+description = "WebDAV file/object storage connector plugin with Depth: 1 PROPFIND discovery, same-origin enforcement, Range random access, and conditional COPY/PUT write-back."
+
+[connector]
+category = "file_object"
+uri_schemes = ["webdav", "webdavs"]
+supports_write_back = true
+supports_cursor_resume = false
+supports_random_access = true
+supports_test_connection = true

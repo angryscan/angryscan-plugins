@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["base_url"],
+  "properties": {
+    "base_url": {
+      "type": "string",
+      "minLength": 1,
+      "title": "Base URL",
+      "description": "HTTP(S) base URL of the WebDAV endpoint (without embedded credentials).",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "base-url"
+    },
+    "username": {
+      "type": "string",
+      "default": "",
+      "title": "Username",
+      "description": "Optional HTTP Basic authentication username.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "username"
+    },
+    "password": {
+      "type": "string",
+      "default": "",
+      "title": "Password",
+      "description": "Optional HTTP Basic authentication password.",
+      "x-ads-widget": "secret",
+      "x-ads-i18n-key": "password"
+    },
+    "root_path": {
+      "type": "string",
+      "default": "",
+      "title": "Root path",
+      "description": "Optional relative subdirectory under base_url to restrict discovery.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "root-path"
+    },
+    "include_globs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Include globs",
+      "description": "Optional glob patterns for relative object paths to include.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "include-globs"
+    },
+    "exclude_globs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Exclude globs",
+      "description": "Optional glob patterns for relative object paths to exclude.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "exclude-globs"
+    },
+    "max_file_size_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "title": "Maximum file size (bytes)",
+      "description": "Skip files larger than this size in bytes (0 means unlimited).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-file-size-bytes"
+    },
+    "max_depth": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 64,
+      "default": 16,
+      "title": "Maximum recursion depth",
+      "description": "Maximum directory depth for recursive Depth: 1 PROPFIND traversal.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-depth"
+    },
+    "ca_cert_pem": {
+      "type": "string",
+      "title": "Custom CA certificate (PEM)",
+      "description": "Optional PEM-encoded custom root CA certificate chain for HTTPS verification.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "ca-cert-pem"
+    },
+    "tls_insecure_skip_verify": {
+      "type": "boolean",
+      "default": false,
+      "title": "Skip TLS certificate verification",
+      "description": "Disable TLS server certificate verification (insecure; use only in controlled test environments).",
+      "x-ads-widget": "boolean",
+      "x-ads-i18n-key": "tls-insecure-skip-verify"
+    },
+    "timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 60,
+      "title": "Request timeout (seconds)",
+      "description": "Maximum seconds allowed for a single WebDAV HTTP request.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "timeout-secs"
+    }
+  }
+}

@@ -1,0 +1,44 @@
+[package]
+name = "ads-connector-mssql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Read-only Microsoft SQL Server tabular connector plugin (native-c-abi v1.4)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ads-connector-common = { version = "0.1.0", path = "../../../libs/ads-connector-common" }
+ads-plugin = { workspace = true }
+ads-plugin-sdk = { workspace = true }
+ads-types = { workspace = true }
+futures-util = "0.3"
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tiberius-ng = { version = "0.14.0", default-features = false, features = ["tds80", "rustls-no-provider"] }
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["compat"] }
+url = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

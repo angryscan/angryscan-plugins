@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["connection_uri"],
+  "properties": {
+    "connection_uri": {
+      "type": "string",
+      "minLength": 1,
+      "title": "Connection URI",
+      "description": "MongoDB connection URI (mongodb:// or mongodb+srv://). Credentials may also be provided separately via username/password.",
+      "x-ads-widget": "secret",
+      "x-ads-i18n-key": "connection-uri"
+    },
+    "username": {
+      "type": "string",
+      "default": "",
+      "title": "Username",
+      "description": "Optional read-only MongoDB username overriding URI credentials.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "username"
+    },
+    "password": {
+      "type": "string",
+      "default": "",
+      "title": "Password",
+      "description": "Optional password for the MongoDB user account.",
+      "x-ads-widget": "secret",
+      "x-ads-i18n-key": "password"
+    },
+    "auth_source": {
+      "type": "string",
+      "default": "",
+      "title": "Auth source",
+      "description": "Optional authentication database (e.g. admin).",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "auth-source"
+    },
+    "databases": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Databases",
+      "description": "Optional list of databases to include. When empty, all non-system databases are discovered.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "databases"
+    },
+    "include_collections": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Include collections",
+      "description": "Optional glob patterns for database.collection names to include.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "include-collections"
+    },
+    "exclude_collections": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Exclude collections",
+      "description": "Optional glob patterns for database.collection names to exclude.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "exclude-collections"
+    },
+    "batch_size": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "default": 500,
+      "title": "Batch size",
+      "description": "Maximum number of documents fetched per batch.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "batch-size"
+    },
+    "tls_enabled": {
+      "type": "boolean",
+      "default": false,
+      "title": "Enable TLS",
+      "description": "Force TLS encryption even when not specified in the connection URI (mongodb+srv enables TLS automatically).",
+      "x-ads-widget": "boolean",
+      "x-ads-i18n-key": "tls-enabled"
+    },
+    "ca_cert_pem": {
+      "type": "string",
+      "title": "Custom CA certificate (PEM)",
+      "description": "Optional PEM-encoded custom root CA certificate chain for TLS verification.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "ca-cert-pem"
+    },
+    "tls_insecure_skip_verify": {
+      "type": "boolean",
+      "default": false,
+      "title": "Skip TLS certificate verification",
+      "description": "Disable TLS server certificate verification (insecure; use only in controlled test environments).",
+      "x-ads-widget": "boolean",
+      "x-ads-i18n-key": "tls-insecure-skip-verify"
+    },
+    "connect_timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 300,
+      "default": 15,
+      "title": "Connect timeout (seconds)",
+      "description": "Maximum seconds to wait when establishing a MongoDB connection.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "connect-timeout-secs"
+    },
+    "query_timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 60,
+      "title": "Query timeout (seconds)",
+      "description": "Maximum seconds allowed for a single read operation.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "query-timeout-secs"
+    }
+  }
+}

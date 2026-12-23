@@ -1,0 +1,17 @@
+id = "ads-connector-hive"
+version = "0.1.0"
+kind = "connector"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["connector", "tabular"]
+description = "Read-only Apache HiveServer2 tabular connector plugin over pure-Rust TCLIService TBinaryProtocol (binary NOSASL/PLAIN + TLS and HTTP Basic)."
+
+[connector]
+category = "tabular"
+uri_schemes = ["hive", "hive2"]
+supports_write_back = false
+supports_cursor_resume = true
+supports_random_access = false
+supports_test_connection = true

@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["host"],
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "title": "Host",
+      "description": "Hostname or IP address of the Apache HiveServer2 host.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "host"
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "default": 10000,
+      "title": "Port",
+      "description": "TCP port of HiveServer2 (typically 10000 for binary mode or 10001 for HTTP mode).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "port"
+    },
+    "database": {
+      "type": "string",
+      "default": "default",
+      "title": "Database",
+      "description": "Target Hive database (schema) to discover and scan.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "database"
+    },
+    "transport_mode": {
+      "type": "string",
+      "enum": ["binary", "http"],
+      "default": "binary",
+      "title": "Transport mode",
+      "description": "HiveServer2 transport protocol: binary (TCP + SASL PLAIN/NOSASL) or http (HTTP Basic POST /cliservice).",
+      "x-ads-widget": "select",
+      "x-ads-i18n-key": "transport-mode"
+    },
+    "http_path": {
+      "type": "string",
+      "default": "cliservice",
+      "title": "HTTP path",
+      "description": "Endpoint path used when transport_mode is http (default: cliservice).",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "http-path"
+    },
+    "auth_mode": {
+      "type": "string",
+      "enum": ["plain", "nosasl"],
+      "default": "plain",
+      "title": "Authentication mode",
+      "description": "Binary transport SASL authentication mode: plain (SASL PLAIN) or nosasl.",
+      "x-ads-widget": "select",
+      "x-ads-i18n-key": "auth-mode"
+    },
+    "username": {
+      "type": "string",
+      "default": "hive",
+      "title": "Username",
+      "description": "Read-only HiveServer2 username.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "username"
+    },
+    "password": {
+      "type": "string",
+      "default": "",
+      "title": "Password",
+      "description": "Password for SASL PLAIN or HTTP Basic authentication.",
+      "x-ads-widget": "secret",
+      "x-ads-i18n-key": "password"
+    },
+    "include_tables": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Include tables",
+      "description": "Optional glob patterns for database.table names to include.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "include-tables"
+    },
+    "exclude_tables": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Exclude tables",
+      "description": "Optional glob patterns for database.table names to exclude.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "exclude-tables"
+    },
+    "cursor_column": {
+      "type": "string",
+      "title": "Cursor column",
+      "description": "Optional unique monotonically ordered column for keyset cursor resume and Reveal.",
+      "x-ads-widget": "text",
+      "x-ads-i18n-key": "cursor-column"
+    },
+    "reveal_key_columns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": [],
+      "title": "Reveal key columns",
+      "description": "Optional unique key columns used for Reveal lookups.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "reveal-key-columns"
+    },
+    "batch_size": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "default": 500,
+      "title": "Batch size",
+      "description": "Maximum number of rows fetched per FetchResults batch.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "batch-size"
+    },
+    "tls_enabled": {
+      "type": "boolean",
+      "default": false,
+      "title": "Enable TLS",
+      "description": "Wrap binary TCP or HTTP transport in TLS (rustls + ring).",
+      "x-ads-widget": "boolean",
+      "x-ads-i18n-key": "tls-enabled"
+    },
+    "ca_cert_pem": {
+      "type": "string",
+      "title": "Custom CA certificate (PEM)",
+      "description": "Optional PEM-encoded custom root CA certificate chain for TLS verification.",
+      "x-ads-widget": "textarea",
+      "x-ads-i18n-key": "ca-cert-pem"
+    },
+    "tls_insecure_skip_verify": {
+      "type": "boolean",
+      "default": false,
+      "title": "Skip TLS certificate verification",
+      "description": "Disable TLS server certificate verification (insecure; use only in controlled test environments).",
+      "x-ads-widget": "boolean",
+      "x-ads-i18n-key": "tls-insecure-skip-verify"
+    },
+    "connect_timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 300,
+      "default": 15,
+      "title": "Connect timeout (seconds)",
+      "description": "Maximum seconds to wait when connecting to HiveServer2 in binary mode (HTTP mode applies query_timeout_secs as the end-to-end request timeout).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "connect-timeout-secs"
+    },
+    "query_timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 60,
+      "title": "Query timeout (seconds)",
+      "description": "Maximum seconds allowed for a single HiveServer2 RPC or query.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "query-timeout-secs"
+    }
+  }
+}

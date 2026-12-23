@@ -1,0 +1,46 @@
+[package]
+name = "ads-connector-webdav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "WebDAV file/object connector plugin with PROPFIND discovery, Range random access, and conditional write-back (native-c-abi v1.4)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ads-connector-common = { version = "0.1.0", path = "../../../libs/ads-connector-common" }
+ads-plugin = { workspace = true }
+ads-plugin-sdk = { workspace = true }
+ads-types = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+quick-xml = { version = "0.43.0", features = ["serialize"] }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+time = { workspace = true, features = ["parsing"] }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

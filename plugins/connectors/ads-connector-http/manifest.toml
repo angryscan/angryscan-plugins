@@ -1,0 +1,17 @@
+id = "ads-connector-http"
+version = "0.1.0"
+kind = "connector"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["connector", "file_object"]
+description = "Read-only HTTP(S) file/object connector plugin with bounded same-origin HTML crawling, cross-origin credential-stripping redirects, and Range random access."
+
+[connector]
+category = "file_object"
+uri_schemes = ["http", "https"]
+supports_write_back = false
+supports_cursor_resume = false
+supports_random_access = true
+supports_test_connection = true

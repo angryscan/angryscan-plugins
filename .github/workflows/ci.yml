@@ -8,9 +8,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  # Pinned feat/m3b-vectorscan-engine commit (C-ABI v1.3 + PluginEngineAdapter);
-  # switch back to main after angryscan PR #13 merges.
-  ANGRYSCAN_REF: "b77a51c9eb6a1b900cbc8c83cd8f71b3f7b4d189a7369b2076bb701158d44b27"
+  ANGRYSCAN_REF: "main"
   PDFIUM_TAG: "chromium/8206"
   PDFIUM_LINUX_X64_URL: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-linux-x64.tgz"
   PDFIUM_LINUX_X64_SHA256: "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89"
@@ -139,10 +137,12 @@ jobs:
         run: |
           set -euo pipefail
           FORBIDDEN_PATTERN='liblzo2|libnettle|nettle|libacl|libunrar'
+          CONNECTOR_FORBIDDEN_PATTERN='libssl|libcrypto|libpq|libmysqlclient|libsmbclient|libkrb5|not found|/usr/local'
           LINUX_OS_BASELINE_RE='^(linux-vdso(\.so(\.[0-9]+)*)?|ld-linux[^[:space:]]*|libc\.so(\.[0-9]+)*|libm\.so(\.[0-9]+)*|libpthread\.so(\.[0-9]+)*|libdl\.so(\.[0-9]+)*|librt\.so(\.[0-9]+)*|libstdc\+\+\.so(\.[0-9]+)*|libgcc_s\.so(\.[0-9]+)*)$'
           LINUX_CODEC_RE='^(libz|libbz2|liblzma|libzstd|liblz4)\.so(\.[0-9]+)*$'
           LINUX_SYS_PATH_RE='^(/lib/|/lib64/|/usr/lib/|/usr/lib64/)'
           AUDITED=0
+          CONNECTORS_AUDITED=0
           while IFS= read -r -d '' manifest; do
             if ! grep -Eq '^[[:space:]]*abi[[:space:]]*=[[:space:]]*"native-c-abi"' "$manifest"; then
               continue
@@ -218,6 +218,32 @@ jobs:
                       fi
                     done <<< "$DEPS"
                     ;;
+                  ads-connector-*)
+                    CONNECTORS_AUDITED=$((CONNECTORS_AUDITED + 1))
+                    if grep -Eiq "$CONNECTOR_FORBIDDEN_PATTERN|$FORBIDDEN_PATTERN" <<< "$DEPS"; then
+                      echo "::error::Forbidden or unresolved dynamic dependency in connector $LIB_PATH (for $PKG_NAME)"
+                      exit 1
+                    fi
+                    while IFS= read -r line; do
+                      [[ -z "${line// }" ]] && continue
+                      read -r tok1 tok2 tok3 _ <<< "$line"
+                      base="${tok1##*/}"
+                      if ! [[ "$base" =~ $LINUX_OS_BASELINE_RE ]]; then
+                        echo "::error::Disallowed dynamic dependency '$line' in $LIB_PATH (for $PKG_NAME; pure-Rust connectors permit OS baseline only)"
+                        exit 1
+                      fi
+                      resolved=""
+                      if [[ "$tok2" == "=>" ]]; then
+                        resolved="$tok3"
+                      elif [[ "$tok1" == /* ]]; then
+                        resolved="$tok1"
+                      fi
+                      if [[ -n "$resolved" ]] && ! [[ "$resolved" =~ $LINUX_SYS_PATH_RE ]]; then
+                        echo "::error::Non-system library path '$resolved' in $LIB_PATH (for $PKG_NAME)"
+                        exit 1
+                      fi
+                    done <<< "$DEPS"
+                    ;;
                   *)
                     if grep -Eiq "$FORBIDDEN_PATTERN" <<< "$DEPS"; then
                       echo "::error::Forbidden GPL/LGPL/non-OSI dynamic dependency detected in $LIB_PATH"
@@ -232,7 +258,11 @@ jobs:
               exit 1
             fi
           done < <(find plugins -type f -name 'manifest.toml' -print0 2>/dev/null || true)
-          echo "Dynamic link audit passed ($AUDITED native plugin libraries checked)."
+          if [[ "$CONNECTORS_AUDITED" -lt 10 ]]; then
+            echo "::error::Expected at least 10 connector cdylibs to be audited, got $CONNECTORS_AUDITED"
+            exit 1
+          fi
+          echo "Dynamic link audit passed ($AUDITED native plugin libraries checked, including $CONNECTORS_AUDITED connectors)."
 
       - name: Package and self-verify ads-engine-vectorscan .adsbundle (Linux)
         shell: bash
@@ -242,6 +272,25 @@ jobs:
             --plugin ads-engine-vectorscan \
             -o "$RUNNER_TEMP/ads-engine-vectorscan-linux.adsbundle" \
             --generate-key-out "$RUNNER_TEMP/keys" \
+            --verify
+
+      - name: Package and self-verify all 10 connectors .adsbundle archive (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run -p xtask -- bundle \
+            --plugin ads-connector-postgres \
+            --plugin ads-connector-mysql \
+            --plugin ads-connector-mssql \
+            --plugin ads-connector-clickhouse \
+            --plugin ads-connector-mongodb \
+            --plugin ads-connector-hive \
+            --plugin ads-connector-s3 \
+            --plugin ads-connector-smb \
+            --plugin ads-connector-webdav \
+            --plugin ads-connector-http \
+            -o "$RUNNER_TEMP/ads-connectors-linux.adsbundle" \
+            --generate-key-out "$RUNNER_TEMP/connector-keys" \
             --verify
 
   macos-engine-plugin:
@@ -737,3 +786,626 @@ jobs:
             -- \
             "$WS_FWD/angryscan-plugins/target/x86_64-pc-windows-gnullvm/release/ads_engine_vectorscan.dll" \
             "$WS_FWD/angryscan-plugins/plugins/engines/ads-engine-vectorscan"
+
+  connector-link-audit:
+    name: Connector Link Audit (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: angryscan-plugins
+    steps:
+      - name: Checkout angryscan-plugins
+        uses: actions/checkout@v7
+        with:
+          path: angryscan-plugins
+
+      - name: Checkout sibling angryscan core
+        uses: actions/checkout@v7
+        with:
+          repository: angryscan/angryscan
+          ref: ${{ env.ANGRYSCAN_REF }}
+          path: angryscan
+
+      - name: Setup Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: angryscan-plugins
+
+      - name: Build all 10 connector cdylibs (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CONNECTOR_PKGS=(
+            -p ads-connector-postgres
+            -p ads-connector-mysql
+            -p ads-connector-mssql
+            -p ads-connector-clickhouse
+            -p ads-connector-mongodb
+            -p ads-connector-hive
+            -p ads-connector-s3
+            -p ads-connector-smb
+            -p ads-connector-webdav
+            -p ads-connector-http
+          )
+          cargo build --lib "${CONNECTOR_PKGS[@]}"
+          cargo build --release --lib "${CONNECTOR_PKGS[@]}"
+
+      - name: Audit connector dynamic dependencies (macOS otool -L)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          MACOS_OS_ALLOW_RE='^(/usr/lib/|/System/Library/Frameworks/)'
+          MACOS_FORBIDDEN_RE='libssl|libcrypto|libpq|libmysqlclient|libsmbclient|libkrb5|/opt/homebrew|/usr/local|^@rpath|^@loader_path'
+          CONNECTORS=(
+            ads_connector_postgres
+            ads_connector_mysql
+            ads_connector_mssql
+            ads_connector_clickhouse
+            ads_connector_mongodb
+            ads_connector_hive
+            ads_connector_s3
+            ads_connector_smb
+            ads_connector_webdav
+            ads_connector_http
+          )
+          AUDITED=0
+          for PROFILE_DIR in target/debug target/release; do
+            for STEM in "${CONNECTORS[@]}"; do
+              LIB_PATH="$PROFILE_DIR/lib${STEM}.dylib"
+              if [[ ! -f "$LIB_PATH" ]]; then
+                echo "::error::Expected macOS connector dylib not found: $LIB_PATH"
+                exit 1
+              fi
+              AUDITED=$((AUDITED + 1))
+              echo "Auditing $LIB_PATH"
+              OWN_ID="$(otool -D "$LIB_PATH" | tail -n +2 | awk '{print $1}')"
+              DEPS="$(otool -L "$LIB_PATH" | tail -n +2)"
+              echo "$DEPS"
+              if [[ -z "${DEPS//[[:space:]]/}" ]]; then
+                echo "::error::No dynamic dependencies returned by otool -L for $LIB_PATH"
+                exit 1
+              fi
+              while IFS= read -r line; do
+                [[ -z "${line// }" ]] && continue
+                dep_path="$(printf '%s\n' "$line" | awk '{print $1}')"
+                if [[ -n "$OWN_ID" && "$dep_path" == "$OWN_ID" ]]; then
+                  continue
+                fi
+                if grep -Eiq "$MACOS_FORBIDDEN_RE" <<< "$dep_path"; then
+                  echo "::error::Forbidden macOS connector dependency '$dep_path' in $LIB_PATH"
+                  exit 1
+                fi
+                if ! [[ "$dep_path" =~ $MACOS_OS_ALLOW_RE ]]; then
+                  echo "::error::Disallowed macOS connector dependency '$dep_path' in $LIB_PATH (only /usr/lib/ and /System/Library/Frameworks/ allowed)"
+                  exit 1
+                fi
+              done <<< "$DEPS"
+            done
+          done
+          echo "macOS connector otool -L audit passed ($AUDITED dylibs checked)."
+
+      - name: Build all 10 connector cdylibs (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgs = @(
+            '-p', 'ads-connector-postgres',
+            '-p', 'ads-connector-mysql',
+            '-p', 'ads-connector-mssql',
+            '-p', 'ads-connector-clickhouse',
+            '-p', 'ads-connector-mongodb',
+            '-p', 'ads-connector-hive',
+            '-p', 'ads-connector-s3',
+            '-p', 'ads-connector-smb',
+            '-p', 'ads-connector-webdav',
+            '-p', 'ads-connector-http'
+          )
+          cargo build --release --lib --target x86_64-pc-windows-msvc @pkgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Audit connector DLL imports (Windows dumpbin /dependents)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            Write-Error "vswhere.exe not found at $vswhere"
+            exit 1
+          }
+          $dumpbin = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin -or -not (Test-Path $dumpbin)) {
+            Write-Error "dumpbin.exe not found via vswhere.exe"
+            exit 1
+          }
+          Write-Host "Using dumpbin: $dumpbin"
+
+          # Minimal Windows OS/UCRT allowlist (+ dynamic MSVC CRT vcruntime140*.dll for default
+          # x86_64-pc-windows-msvc builds). Strictly excludes OpenSSL/libpq/libmysqlclient/
+          # libsmbclient/libkrb5/schannel.dll (connectors use pure-Rust rustls + ring).
+          $winAllowRe = '^(kernel32\.dll|ucrtbase\.dll|vcruntime140(_[0-9]+)?\.dll|api-ms-win-crt-[^\s]+\.dll|api-ms-win-core-[^\s]+\.dll|ntdll\.dll|advapi32\.dll|bcrypt\.dll|bcryptprimitives\.dll|ncrypt\.dll|ws2_32\.dll|crypt32\.dll|iphlpapi\.dll|secur32\.dll|dnsapi\.dll|oleaut32\.dll)$'
+          $winForbiddenRe = 'libssl|libcrypto|libpq|libmysqlclient|libsmbclient|libkrb5|liblzo2|libnettle|libacl|libunrar|schannel'
+
+          $connectors = @(
+            'ads_connector_postgres',
+            'ads_connector_mysql',
+            'ads_connector_mssql',
+            'ads_connector_clickhouse',
+            'ads_connector_mongodb',
+            'ads_connector_hive',
+            'ads_connector_s3',
+            'ads_connector_smb',
+            'ads_connector_webdav',
+            'ads_connector_http'
+          )
+
+          $audited = 0
+          $violations = @()
+          foreach ($stem in $connectors) {
+            $dllPath = "target\x86_64-pc-windows-msvc\release\${stem}.dll"
+            if (-not (Test-Path $dllPath)) {
+              Write-Error "Expected Windows connector DLL not found: $dllPath"
+              exit 1
+            }
+            $audited++
+            Write-Host "=== Auditing $dllPath ==="
+            $out = & $dumpbin /dependents $dllPath
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "dumpbin /dependents failed for $dllPath"
+              exit 1
+            }
+
+            $inDeps = $false
+            $deps = @()
+            foreach ($line in $out) {
+              if ($line -match 'Image has the following (delay load )?dependencies:') {
+                $inDeps = $true
+                continue
+              }
+              if ($inDeps) {
+                $trimmed = $line.Trim()
+                if ($trimmed -eq '') { continue }
+                if ($trimmed -match '^Summary$') { break }
+                if ($trimmed -match '\.dll$') {
+                  $deps += $trimmed
+                }
+              }
+            }
+
+            if ($deps.Count -eq 0) {
+              Write-Error "No DLL dependencies extracted by dumpbin for $dllPath"
+              exit 1
+            }
+
+            foreach ($dep in $deps) {
+              $lower = $dep.ToLowerInvariant()
+              Write-Host "  $dep"
+              if ($lower -match $winForbiddenRe) {
+                $violations += "Forbidden Windows connector DLL import '$dep' in $dllPath"
+              } elseif ($lower -notmatch $winAllowRe) {
+                $violations += "Disallowed Windows connector DLL import '$dep' in $dllPath (only standard Windows OS/UCRT/MSVC-CRT DLLs allowed)"
+              }
+            }
+          }
+          if ($violations.Count -gt 0) {
+            foreach ($v in $violations) {
+              Write-Host "::error::$v"
+            }
+            Write-Error "Windows connector dumpbin /dependents audit failed with $($violations.Count) violation(s)."
+            exit 1
+          }
+          Write-Host "Windows connector dumpbin /dependents audit passed ($audited DLLs checked)."
+
+  connector-integration:
+    name: Connector Docker Integration (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [sql-it, nosql-hive-it, file-object-it]
+    defaults:
+      run:
+        working-directory: angryscan-plugins
+    steps:
+      - name: Checkout angryscan-plugins
+        uses: actions/checkout@v7
+        with:
+          path: angryscan-plugins
+
+      - name: Checkout sibling angryscan core
+        uses: actions/checkout@v7
+        with:
+          repository: angryscan/angryscan
+          ref: ${{ env.ANGRYSCAN_REF }}
+          path: angryscan
+
+      - name: Setup Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: angryscan-plugins
+
+      - name: Start SQL integration services & run tests (Postgres, MySQL 8.4, MariaDB 11, MSSQL 2022, ClickHouse 24)
+        if: matrix.group == 'sql-it'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f ads-it-pg ads-it-mysql ads-it-mariadb ads-it-mssql ads-it-ch >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name ads-it-pg -p 127.0.0.1:15432:5432 \
+            -e POSTGRES_USER=ads_ro -e POSTGRES_PASSWORD=ads_test_pass -e POSTGRES_DB=ads_it \
+            postgres:16-alpine
+
+          docker run -d --name ads-it-mysql -p 127.0.0.1:13306:3306 \
+            -e MYSQL_ROOT_PASSWORD=ads_test_pass -e MYSQL_DATABASE=ads_it \
+            -e MYSQL_USER=ads_ro -e MYSQL_PASSWORD=ads_test_pass \
+            mysql:8.4
+
+          docker run -d --name ads-it-mariadb -p 127.0.0.1:13307:3306 \
+            -e MARIADB_ROOT_PASSWORD=ads_test_pass -e MARIADB_DATABASE=ads_it \
+            -e MARIADB_USER=ads_ro -e MARIADB_PASSWORD=ads_test_pass \
+            mariadb:11
+
+          docker run -d --name ads-it-mssql -p 127.0.0.1:11433:1433 \
+            -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD='AdsTest!Pass2026' -e MSSQL_PID=Express \
+            mcr.microsoft.com/mssql/server:2022-latest
+
+          docker run -d --name ads-it-ch -p 127.0.0.1:18123:8123 \
+            -e CLICKHOUSE_USER=ads_ro -e CLICKHOUSE_PASSWORD=ads_test_pass \
+            -e CLICKHOUSE_DB=ads_it -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
+            clickhouse/clickhouse-server:24-alpine
+
+          echo "Waiting for PostgreSQL..."
+          ready=0
+          for _ in $(seq 1 60); do
+            if docker exec ads-it-pg pg_isready -h 127.0.0.1 -U ads_ro -d ads_it >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::PostgreSQL did not become ready in time"
+            docker logs ads-it-pg || true
+            exit 1
+          fi
+          docker exec ads-it-pg psql -U ads_ro -d ads_it -c \
+            "CREATE TABLE IF NOT EXISTS customers (id INT PRIMARY KEY, email TEXT, phone TEXT);
+             INSERT INTO customers (id, email, phone) VALUES (1, 'alice@example.com', '+1-555-0101') ON CONFLICT DO NOTHING;"
+
+          echo "Waiting for MySQL 8.4..."
+          ready=0
+          for _ in $(seq 1 90); do
+            if docker exec ads-it-mysql mysqladmin ping -h 127.0.0.1 -uads_ro -pads_test_pass --silent >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::MySQL 8.4 did not become ready in time"
+            docker logs ads-it-mysql || true
+            exit 1
+          fi
+          docker exec ads-it-mysql mysql -uads_ro -pads_test_pass ads_it -e \
+            "CREATE TABLE IF NOT EXISTS customers (id INT PRIMARY KEY, email VARCHAR(255), phone VARCHAR(64));
+             INSERT IGNORE INTO customers (id, email, phone) VALUES (1, 'alice@example.com', '+1-555-0102');"
+
+          echo "Waiting for MariaDB 11..."
+          ready=0
+          for _ in $(seq 1 90); do
+            if docker exec ads-it-mariadb mariadb-admin ping -h 127.0.0.1 -uads_ro -pads_test_pass --silent >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::MariaDB 11 did not become ready in time"
+            docker logs ads-it-mariadb || true
+            exit 1
+          fi
+          docker exec ads-it-mariadb mariadb -uads_ro -pads_test_pass ads_it -e \
+            "CREATE TABLE IF NOT EXISTS customers (id INT PRIMARY KEY, email VARCHAR(255), phone VARCHAR(64));
+             INSERT IGNORE INTO customers (id, email, phone) VALUES (1, 'bob@example.com', '+1-555-0103');"
+
+          echo "Waiting for ClickHouse..."
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18123/ping >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::ClickHouse did not become ready in time"
+            docker logs ads-it-ch || true
+            exit 1
+          fi
+          curl -fsS -u ads_ro:ads_test_pass 'http://127.0.0.1:18123/' \
+            --data-binary "CREATE TABLE IF NOT EXISTS ads_it.customers (id UInt64, email String, phone String) ENGINE = MergeTree ORDER BY id"
+          curl -fsS -u ads_ro:ads_test_pass 'http://127.0.0.1:18123/' \
+            --data-binary "INSERT INTO ads_it.customers VALUES (1, 'alice@example.com', '+1-555-0104')"
+
+          echo "Waiting for SQL Server 2022..."
+          SQLCMD=""
+          ready=0
+          for _ in $(seq 1 90); do
+            if docker exec ads-it-mssql test -x /opt/mssql-tools18/bin/sqlcmd; then
+              SQLCMD="/opt/mssql-tools18/bin/sqlcmd -C"
+            elif docker exec ads-it-mssql test -x /opt/mssql-tools/bin/sqlcmd; then
+              SQLCMD="/opt/mssql-tools/bin/sqlcmd"
+            fi
+            if [[ -n "$SQLCMD" ]] && docker exec ads-it-mssql bash -lc "$SQLCMD -S localhost -U sa -P 'AdsTest!Pass2026' -Q 'SELECT 1'" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" -ne 1 || -z "$SQLCMD" ]]; then
+            echo "::error::SQL Server 2022 did not become ready in time"
+            docker logs ads-it-mssql || true
+            exit 1
+          fi
+          docker exec ads-it-mssql bash -lc "$SQLCMD -S localhost -U sa -P 'AdsTest!Pass2026' -Q \"IF DB_ID('ads_it') IS NULL CREATE DATABASE ads_it;\""
+          docker exec ads-it-mssql bash -lc "$SQLCMD -S localhost -U sa -P 'AdsTest!Pass2026' -d ads_it -Q \"IF OBJECT_ID('dbo.customers','U') IS NULL CREATE TABLE dbo.customers (id INT PRIMARY KEY, email NVARCHAR(255), phone NVARCHAR(64)); IF NOT EXISTS (SELECT 1 FROM dbo.customers WHERE id = 1) INSERT INTO dbo.customers (id, email, phone) VALUES (1, N'alice@example.com', N'+1-555-0105');\""
+
+          export ADS_CONN_IT=1
+          export ADS_PG_TEST_CONFIG='{"host":"127.0.0.1","port":15432,"database":"ads_it","username":"ads_ro","password":"ads_test_pass","tls_mode":"disable"}'
+          export ADS_MYSQL_TEST_CONFIG='{"host":"127.0.0.1","port":13306,"database":"ads_it","username":"ads_ro","password":"ads_test_pass","tls_mode":"disable"}'
+          export ADS_MSSQL_TEST_CONFIG='{"host":"127.0.0.1","port":11433,"database":"ads_it","username":"sa","password":"AdsTest!Pass2026","tls_mode":"prefer","tls_insecure_skip_verify":true}'
+          export ADS_CH_TEST_CONFIG='{"host":"127.0.0.1","port":18123,"scheme":"http","username":"ads_ro","password":"ads_test_pass","databases":["ads_it"]}'
+
+          cargo test -p ads-connector-postgres -p ads-connector-mysql -p ads-connector-mssql -p ads-connector-clickhouse -- --ignored
+
+          echo "Re-running ads-connector-mysql integration test against MariaDB 11..."
+          ADS_MYSQL_TEST_CONFIG='{"host":"127.0.0.1","port":13307,"database":"ads_it","username":"ads_ro","password":"ads_test_pass","tls_mode":"disable"}' \
+            cargo test -p ads-connector-mysql -- --ignored
+
+      - name: Start NoSQL & Hive integration services & run tests (MongoDB 7, Apache Hive 4.0.0)
+        if: matrix.group == 'nosql-hive-it'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f ads-it-mongo ads-it-hive >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name ads-it-mongo -p 127.0.0.1:27017:27017 \
+            -e MONGO_INITDB_ROOT_USERNAME=ads_ro -e MONGO_INITDB_ROOT_PASSWORD=ads_test_pass \
+            mongo:7
+
+          docker run -d --name ads-it-hive -p 127.0.0.1:10000:10000 \
+            -e SERVICE_NAME=hiveserver2 \
+            apache/hive:4.0.0
+
+          echo "Waiting for MongoDB 7..."
+          ready=0
+          for _ in $(seq 1 60); do
+            if docker exec ads-it-mongo mongosh --quiet -u ads_ro -p ads_test_pass --authenticationDatabase admin --eval "db.adminCommand('ping').ok" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::MongoDB 7 did not become ready in time"
+            docker logs ads-it-mongo || true
+            exit 1
+          fi
+          docker exec ads-it-mongo mongosh --quiet -u ads_ro -p ads_test_pass --authenticationDatabase admin --eval \
+            "db.getSiblingDB('ads_it').customers.insertOne({ _id: 1, email: 'alice@example.com', phone: '+1-555-0106' })"
+
+          echo "Waiting for HiveServer2 (apache/hive:4.0.0)..."
+          ready=0
+          for _ in $(seq 1 120); do
+            if docker exec ads-it-hive /opt/hive/bin/beeline -u 'jdbc:hive2://localhost:10000/default' -n hive -e 'SELECT 1' >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::HiveServer2 did not become ready in time"
+            docker logs ads-it-hive || true
+            exit 1
+          fi
+          docker exec ads-it-hive /opt/hive/bin/beeline -u 'jdbc:hive2://localhost:10000/default' -n hive -e \
+            "CREATE TABLE IF NOT EXISTS customers (id INT, email STRING, phone STRING);
+             INSERT INTO customers VALUES (1, 'alice@example.com', '+1-555-0107');"
+
+          export ADS_CONN_IT=1
+          export ADS_MONGO_TEST_CONFIG='{"connection_uri":"mongodb://127.0.0.1:27017","username":"ads_ro","password":"ads_test_pass","auth_source":"admin","databases":["ads_it"],"tls_enabled":false}'
+          export ADS_HIVE_TEST_CONFIG='{"host":"127.0.0.1","port":10000,"database":"default","transport_mode":"binary","auth_mode":"plain","username":"hive","password":"anonymous","tls_enabled":false}'
+
+          cargo test -p ads-connector-mongodb -p ads-connector-hive -- --ignored
+
+      - name: Start File/Object integration services & run tests (MinIO, Samba, WebDAV, Local HTTPS)
+        if: matrix.group == 'file-object-it'
+        shell: bash
+        run: |
+          set -euo pipefail
+          HTTPS_PID=""
+          cleanup() {
+            if [[ -n "$HTTPS_PID" ]]; then kill "$HTTPS_PID" >/dev/null 2>&1 || true; fi
+            docker rm -f ads-it-minio ads-it-smb ads-it-webdav >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name ads-it-minio -p 127.0.0.1:19000:9000 \
+            -e MINIO_ROOT_USER=adsminio -e MINIO_ROOT_PASSWORD=adsminiopass \
+            cgr.dev/chainguard/minio:latest server /data
+
+          docker run -d --name ads-it-smb -p 127.0.0.1:1445:445 \
+            -e USER=adssmb -e PASS=adssmbpass -e NAME=docs -e RW=true \
+            dockurr/samba
+
+          docker run -d --name ads-it-webdav -p 127.0.0.1:18080:80 \
+            -e AUTH_TYPE=Basic -e USERNAME=adsdav -e PASSWORD=adsdavpass \
+            bytemark/webdav
+
+          echo "Waiting for MinIO..."
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:19000/minio/health/live >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::MinIO did not become ready in time"
+            docker logs ads-it-minio || true
+            exit 1
+          fi
+          python3 - <<'PY'
+          import datetime, hashlib, hmac, urllib.request
+
+          endpoint = "http://127.0.0.1:19000"
+          host = "127.0.0.1:19000"
+          access_key = "adsminio"
+          secret_key = "adsminiopass"
+          region = "us-east-1"
+          service = "s3"
+
+          def sign(key, msg):
+              return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+          def s3_put(path, body=b""):
+              now = datetime.datetime.now(datetime.timezone.utc)
+              amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+              date_stamp = now.strftime("%Y%m%d")
+              payload_hash = hashlib.sha256(body).hexdigest()
+              canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+              signed_headers = "host;x-amz-content-sha256;x-amz-date"
+              canonical_request = f"PUT\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+              scope = f"{date_stamp}/{region}/{service}/aws4_request"
+              string_to_sign = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(canonical_request.encode()).hexdigest()}"
+              k_date = sign(("AWS4" + secret_key).encode(), date_stamp)
+              k_region = sign(k_date, region)
+              k_service = sign(k_region, service)
+              k_signing = sign(k_service, "aws4_request")
+              sig = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
+              auth = f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+              req = urllib.request.Request(
+                  f"{endpoint}{path}",
+                  data=body,
+                  method="PUT",
+                  headers={
+                      "x-amz-date": amz_date,
+                      "x-amz-content-sha256": payload_hash,
+                      "Authorization": auth,
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  assert 200 <= resp.status < 300, resp.status
+
+          s3_put("/ads-it", b"")
+          s3_put("/ads-it/sample.txt", b"alice@example.com +1-555-0108\n")
+          PY
+
+          echo "Waiting for Samba..."
+          ready=0
+          for _ in $(seq 1 60); do
+            if docker exec ads-it-smb sh -c 'smbcontrol smbd ping >/dev/null 2>&1 || pgrep smbd >/dev/null 2>&1' \
+              && python3 -c "import socket; s = socket.create_connection(('127.0.0.1', 1445), 1); s.close()" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::Samba did not become ready in time"
+            docker logs ads-it-smb || true
+            exit 1
+          fi
+          docker exec ads-it-smb sh -c "printf 'alice@example.com +1-555-0109\n' > /shared/sample.txt && chown adssmb:smb /shared/sample.txt && chmod 644 /shared/sample.txt"
+
+          echo "Waiting for WebDAV..."
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS -u adsdav:adsdavpass -X PROPFIND -H 'Depth: 0' http://127.0.0.1:18080/ >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::WebDAV did not become ready in time"
+            docker logs ads-it-webdav || true
+            exit 1
+          fi
+          curl -fsS -u adsdav:adsdavpass -X PUT --data-binary 'alice@example.com +1-555-0110' http://127.0.0.1:18080/sample.txt
+
+          echo "Starting local HTTPS server with custom test CA..."
+          HTTPS_DIR="$RUNNER_TEMP/https-it"
+          mkdir -p "$HTTPS_DIR/www"
+          printf '<html><body><a href="/sample.txt">Sample</a></body></html>\n' > "$HTTPS_DIR/www/index.html"
+          printf 'alice@example.com +1-555-0111\n' > "$HTTPS_DIR/www/sample.txt"
+
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -keyout "$HTTPS_DIR/ca.key" -out "$HTTPS_DIR/ca.pem" \
+            -subj "/CN=ADS Integration Test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -newkey rsa:2048 -nodes \
+            -keyout "$HTTPS_DIR/server.key" -out "$HTTPS_DIR/server.csr" \
+            -subj "/CN=127.0.0.1"
+          printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth\n' > "$HTTPS_DIR/server.ext"
+          openssl x509 -req -in "$HTTPS_DIR/server.csr" \
+            -CA "$HTTPS_DIR/ca.pem" -CAkey "$HTTPS_DIR/ca.key" -CAcreateserial \
+            -out "$HTTPS_DIR/server.pem" -days 1 -extfile "$HTTPS_DIR/server.ext"
+
+          python3 - "$HTTPS_DIR" <<'PY' &
+          import functools, http.server, ssl, sys
+          base = sys.argv[1]
+          handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=f"{base}/www")
+          httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 18443), handler)
+          ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.load_cert_chain(f"{base}/server.pem", f"{base}/server.key")
+          httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+          httpd.serve_forever()
+          PY
+          HTTPS_PID=$!
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS --cacert "$HTTPS_DIR/ca.pem" https://127.0.0.1:18443/index.html >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::Local HTTPS test server did not become ready in time"
+            exit 1
+          fi
+
+          export ADS_CONN_IT=1
+          export ADS_S3_TEST_CONFIG='{"bucket":"ads-it","region":"us-east-1","endpoint":"http://127.0.0.1:19000","access_key_id":"adsminio","secret_access_key":"adsminiopass","addressing_style":"path"}'
+          export ADS_SMB_TEST_CONFIG='{"host":"127.0.0.1","port":1445,"share":"docs","username":"adssmb","password":"adssmbpass","require_signing":false}'
+          export ADS_WEBDAV_TEST_CONFIG='{"base_url":"http://127.0.0.1:18080","username":"adsdav","password":"adsdavpass","root_path":""}'
+          ADS_HTTP_TEST_CONFIG="$(python3 -c 'import json, sys; print(json.dumps({"seed_urls": ["https://127.0.0.1:18443/index.html"], "ca_cert_pem": open(sys.argv[1]).read()}))' "$HTTPS_DIR/ca.pem")"
+          export ADS_HTTP_TEST_CONFIG
+
+          cargo test -p ads-connector-s3 -p ads-connector-smb -p ads-connector-webdav -p ads-connector-http -- --ignored

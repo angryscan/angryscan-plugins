@@ -1,0 +1,17 @@
+id = "ads-connector-s3"
+version = "0.1.0"
+kind = "connector"
+abi = "native-c-abi"
+isolation = "auto"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["connector", "file_object", "write_back"]
+description = "S3 and S3-compatible object storage connector plugin (AWS S3, MinIO, Ceph RGW) with AWS SigV4 signing, Range random access, and conditional write-back."
+
+[connector]
+category = "file_object"
+uri_schemes = ["s3", "s3a"]
+supports_write_back = true
+supports_cursor_resume = false
+supports_random_access = true
+supports_test_connection = true

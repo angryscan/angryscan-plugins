@@ -1,0 +1,34 @@
+[package]
+name = "ads-connector-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Shared runtime, rustls+ring TLS, retry, filtering, SQL quoting, and locator utilities for Angry Data Scanner connector plugins"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+ads-plugin-sdk = { workspace = true }
+ads-types = { workspace = true }
+base64 = { workspace = true }
+globset = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
+
+[lints]
+workspace = true
