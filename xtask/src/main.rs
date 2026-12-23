@@ -89,7 +89,8 @@ struct TufInitArgs {
     /// Disable `consistent_snapshot` in `1.root.json` (enabled by default).
     #[arg(long)]
     no_consistent_snapshot: bool,
-    /// Overwrite existing role keys in `--keys-dir`.
+    /// Overwrite existing role keys in `--keys-dir` and root metadata in `--out-dir/metadata`
+    /// (removing stale `<N>.root.json` files).
     #[arg(long)]
     force: bool,
     /// Optional explicit Unix timestamp in seconds (for deterministic builds/tests).
