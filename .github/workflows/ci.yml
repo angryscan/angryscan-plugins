@@ -8,9 +8,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  # Pinned feat/m3c-1-connectors commit (C-ABI v1.4 + ConnectorRegistry + remote Reveal/Mask);
-  # switch back to main after angryscan PR #14 merges.
-  ANGRYSCAN_REF: "e8d6d7a208f530f4a85e6f65a3859b27a21513435ba27ce502b94b5c76425cdc"
+  ANGRYSCAN_REF: "main"
   PDFIUM_TAG: "chromium/8206"
   PDFIUM_LINUX_X64_URL: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-linux-x64.tgz"
   PDFIUM_LINUX_X64_SHA256: "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89"
@@ -937,7 +935,7 @@ jobs:
           # Minimal Windows OS/UCRT allowlist (+ dynamic MSVC CRT vcruntime140*.dll for default
           # x86_64-pc-windows-msvc builds). Strictly excludes OpenSSL/libpq/libmysqlclient/
           # libsmbclient/libkrb5/schannel.dll (connectors use pure-Rust rustls + ring).
-          $winAllowRe = '^(kernel32\.dll|ucrtbase\.dll|vcruntime140(_[0-9]+)?\.dll|api-ms-win-crt-[^\s]+\.dll|api-ms-win-core-[^\s]+\.dll|ntdll\.dll|advapi32\.dll|bcrypt\.dll|bcryptprimitives\.dll|ws2_32\.dll|crypt32\.dll|iphlpapi\.dll|secur32\.dll|dnsapi\.dll|oleaut32\.dll)$'
+          $winAllowRe = '^(kernel32\.dll|ucrtbase\.dll|vcruntime140(_[0-9]+)?\.dll|api-ms-win-crt-[^\s]+\.dll|api-ms-win-core-[^\s]+\.dll|ntdll\.dll|advapi32\.dll|bcrypt\.dll|bcryptprimitives\.dll|ncrypt\.dll|ws2_32\.dll|crypt32\.dll|iphlpapi\.dll|secur32\.dll|dnsapi\.dll|oleaut32\.dll)$'
           $winForbiddenRe = 'libssl|libcrypto|libpq|libmysqlclient|libsmbclient|libkrb5|liblzo2|libnettle|libacl|libunrar|schannel'
 
           $connectors = @(
