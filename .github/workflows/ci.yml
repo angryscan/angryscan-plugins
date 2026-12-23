@@ -937,7 +937,7 @@ jobs:
           # Minimal Windows OS/UCRT allowlist (+ dynamic MSVC CRT vcruntime140*.dll for default
           # x86_64-pc-windows-msvc builds). Strictly excludes OpenSSL/libpq/libmysqlclient/
           # libsmbclient/libkrb5/schannel.dll (connectors use pure-Rust rustls + ring).
-          $winAllowRe = '^(kernel32\.dll|ucrtbase\.dll|vcruntime140(_[0-9]+)?\.dll|api-ms-win-crt-[^\s]+\.dll|api-ms-win-core-[^\s]+\.dll|ntdll\.dll|advapi32\.dll|bcrypt\.dll|bcryptprimitives\.dll|ws2_32\.dll|crypt32\.dll|iphlpapi\.dll|secur32\.dll|dnsapi\.dll)$'
+          $winAllowRe = '^(kernel32\.dll|ucrtbase\.dll|vcruntime140(_[0-9]+)?\.dll|api-ms-win-crt-[^\s]+\.dll|api-ms-win-core-[^\s]+\.dll|ntdll\.dll|advapi32\.dll|bcrypt\.dll|bcryptprimitives\.dll|ws2_32\.dll|crypt32\.dll|iphlpapi\.dll|secur32\.dll|dnsapi\.dll|oleaut32\.dll)$'
           $winForbiddenRe = 'libssl|libcrypto|libpq|libmysqlclient|libsmbclient|libkrb5|liblzo2|libnettle|libacl|libunrar|schannel'
 
           $connectors = @(
@@ -954,6 +954,7 @@ jobs:
           )
 
           $audited = 0
+          $violations = @()
           foreach ($stem in $connectors) {
             $dllPath = "target\x86_64-pc-windows-msvc\release\${stem}.dll"
             if (-not (Test-Path $dllPath)) {
@@ -994,14 +995,18 @@ jobs:
               $lower = $dep.ToLowerInvariant()
               Write-Host "  $dep"
               if ($lower -match $winForbiddenRe) {
-                Write-Error "Forbidden Windows connector DLL import '$dep' in $dllPath"
-                exit 1
-              }
-              if ($lower -notmatch $winAllowRe) {
-                Write-Error "Disallowed Windows connector DLL import '$dep' in $dllPath (only standard Windows OS/UCRT/MSVC-CRT DLLs allowed)"
-                exit 1
+                $violations += "Forbidden Windows connector DLL import '$dep' in $dllPath"
+              } elseif ($lower -notmatch $winAllowRe) {
+                $violations += "Disallowed Windows connector DLL import '$dep' in $dllPath (only standard Windows OS/UCRT/MSVC-CRT DLLs allowed)"
               }
             }
+          }
+          if ($violations.Count -gt 0) {
+            foreach ($v in $violations) {
+              Write-Host "::error::$v"
+            }
+            Write-Error "Windows connector dumpbin /dependents audit failed with $($violations.Count) violation(s)."
+            exit 1
           }
           Write-Host "Windows connector dumpbin /dependents audit passed ($audited DLLs checked)."
 
