@@ -613,14 +613,19 @@ pub fn dbnet_postprocess(
                 }
             }
 
-            // Evaluate mean probability over the axis-aligned bounding box (`box_score_fast`).
+            // Evaluate mean probability over the axis-aligned bounding box (`box_score_fast`),
+            // skipping non-finite values so an isolated NaN/+Inf in an empty corner of a concave
+            // or diagonal component's AABB does not poison the mean score.
             let mut score_sum = 0.0f64;
             let mut count = 0u64;
             for y in min_y..=max_y {
                 let row_off = y * map_w;
                 for x in min_x..=max_x {
-                    score_sum += f64::from(prob_map[row_off + x]);
-                    count += 1;
+                    let v = prob_map[row_off + x];
+                    if v.is_finite() {
+                        score_sum += f64::from(v);
+                        count += 1;
+                    }
                 }
             }
             if count == 0 {

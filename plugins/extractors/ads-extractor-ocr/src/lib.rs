@@ -1442,20 +1442,18 @@ mod tests {
 
     #[test]
     fn dbnet_postprocess_caps_candidates_at_max_and_preserves_box_next_to_infinity() {
-        // 1. 1200 valid components (> MAX_DET_CANDIDATES) -> capped at MAX_DET_CANDIDATES.
+        // 1. 1200 valid components (> MAX_DET_CANDIDATES) -> capped at MAX_DET_CANDIDATES,
+        //    retaining only the high-scoring (0.95) tail group rather than the first 200 (0.60).
         let cols = 40usize;
         let rows = 30usize;
+        let low_count = cols * rows - MAX_DET_CANDIDATES; // 200 (rows 0..5)
         let map_w = cols * 3;
         let map_h = rows * 3;
         let mut prob = vec![0.0f32; map_w * map_h];
         for r in 0..rows {
             for c in 0..cols {
                 let comp_idx = r * cols + c;
-                let score = if comp_idx < MAX_DET_CANDIDATES {
-                    0.95
-                } else {
-                    0.60
-                };
+                let score = if comp_idx < low_count { 0.60 } else { 0.95 };
                 for dy in 0..2 {
                     for dx in 0..2 {
                         prob[(r * 3 + dy) * map_w + (c * 3 + dx)] = score;
@@ -1465,6 +1463,12 @@ mod tests {
         }
         let boxes = dbnet_postprocess(&prob, map_w, map_h, 1200, 900);
         assert_eq!(boxes.len(), MAX_DET_CANDIDATES);
+        // Low-score rows (r in 0..5) have y0 <= 112; high-score rows (r >= 5) have y0 >= 142.
+        assert!(
+            boxes.iter().all(|b| b.y0 >= 140),
+            "all retained boxes must belong to the high-scoring group (r >= 5), min y0={:?}",
+            boxes.iter().map(|b| b.y0).min()
+        );
 
         // 2. Valid text box with an adjacent f32::INFINITY pixel must not be dropped.
         let inf_w = 32usize;
@@ -1481,6 +1485,31 @@ mod tests {
             inf_boxes.len(),
             1,
             "valid box adjacent to +Inf must be preserved: {inf_boxes:?}"
+        );
+
+        // 3. Concave (L-shaped) component with +Inf and NaN inside the empty corner of its AABB
+        //    must not have its mean_score poisoned.
+        let mut concave_map = vec![0.0f32; inf_w * inf_h];
+        // Vertical bar: x=4..8, y=4..16
+        for y in 4..16 {
+            for x in 4..8 {
+                concave_map[y * inf_w + x] = 0.9;
+            }
+        }
+        // Horizontal bar: x=4..16, y=12..16
+        for y in 12..16 {
+            for x in 4..16 {
+                concave_map[y * inf_w + x] = 0.9;
+            }
+        }
+        // Place non-finite values in the empty upper-right corner of the AABB (x=10..15, y=5..10).
+        concave_map[6 * inf_w + 12] = f32::INFINITY;
+        concave_map[7 * inf_w + 13] = f32::NAN;
+        let concave_boxes = dbnet_postprocess(&concave_map, inf_w, inf_h, 320, 320);
+        assert_eq!(
+            concave_boxes.len(),
+            1,
+            "concave component with non-finite AABB corner must be preserved: {concave_boxes:?}"
         );
     }
 
@@ -1499,11 +1528,12 @@ mod tests {
     fn resolve_raster_locator_enforces_max_pages_and_single_pass_bounds_for_tiff() {
         let tiff_bytes = build_multipage_small_tiff(4, 32, 32);
         let cfg = OcrConfig {
+            min_image_dim: 16,
             max_pages: 2,
             ..OcrConfig::default()
         };
 
-        // page > cfg.max_pages -> Ok(None) immediately without invoking OCR.
+        // page > cfg.max_pages -> Ok(None) immediately without invoking OCR (and not masked by SkipSmall).
         let over_max = resolve_raster_locator(&tiff_bytes, OcrFormat::Tiff, 3, &cfg, || {
             panic!("OCR must not be initialized for page > max_pages")
         })
@@ -1512,6 +1542,7 @@ mod tests {
 
         // page beyond actual page count (5 > 4) with max_pages = 10 -> Ok(None).
         let cfg_high = OcrConfig {
+            min_image_dim: 16,
             max_pages: 10,
             ..OcrConfig::default()
         };
