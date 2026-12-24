@@ -8,10 +8,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  ANGRYSCAN_REF: "main"
+  ANGRYSCAN_REF: "feat/m3d-ocr-extractor"
   PDFIUM_TAG: "chromium/8206"
-  PDFIUM_LINUX_X64_URL: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-linux-x64.tgz"
-  PDFIUM_LINUX_X64_SHA256: "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89"
   LIBARCHIVE_VERSION: "3.8.1"
   LIBARCHIVE_TARBALL_URL: "https://github.com/libarchive/libarchive/releases/download/v3.8.1/libarchive-3.8.1.tar.gz"
   LIBARCHIVE_TARBALL_SHA256: "bde832a5e3344dc723cfe9cc37f8e54bde04565bfe6f136bc1bd31ab352e9fab"
@@ -60,16 +58,25 @@ jobs:
         with:
           workspaces: angryscan-plugins
 
-      - name: Download pinned non-V8/non-XFA libpdfium (SHA-256 verified)
+      - name: Cache pinned non-V8/non-XFA libpdfium
+        id: cache-pdfium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/angryscan-pdfium
+          key: pdfium-${{ env.PDFIUM_TAG }}-linux-x64
+
+      - name: Fetch pinned non-V8/non-XFA libpdfium (SHA-256 verified)
         shell: bash
         run: |
           set -euo pipefail
-          PDFIUM_DIR="$RUNNER_TEMP/pdfium"
-          mkdir -p "$PDFIUM_DIR"
-          curl -fsSL "$PDFIUM_LINUX_X64_URL" -o "$PDFIUM_DIR/pdfium-linux-x64.tgz"
-          echo "$PDFIUM_LINUX_X64_SHA256  $PDFIUM_DIR/pdfium-linux-x64.tgz" | sha256sum -c -
-          tar -xzf "$PDFIUM_DIR/pdfium-linux-x64.tgz" -C "$PDFIUM_DIR"
-          echo "ADS_PDFIUM_LIB_DIR=$PDFIUM_DIR/lib" >> "$GITHUB_ENV"
+          PDFIUM_OUT="$(cargo run -p xtask -- fetch-pdfium)"
+          echo "$PDFIUM_OUT"
+          PDFIUM_LIB_DIR="$(printf '%s\n' "$PDFIUM_OUT" | sed -n 's/^pdfium_lib_dir=//p' | tr -d '\r')"
+          if [[ -z "$PDFIUM_LIB_DIR" || ! -f "$PDFIUM_LIB_DIR/libpdfium.so" ]]; then
+            echo "::error::fetch-pdfium did not return a valid PDFium library directory: '$PDFIUM_LIB_DIR'"
+            exit 1
+          fi
+          echo "ADS_PDFIUM_LIB_DIR=$PDFIUM_LIB_DIR" >> "$GITHUB_ENV"
 
       - name: Cache pinned BSD-2 libarchive source
         id: cache-libarchive
@@ -218,6 +225,31 @@ jobs:
                       fi
                     done <<< "$DEPS"
                     ;;
+                  ads-extractor-ocr)
+                    if grep -Eiq "libonnxruntime|libpdfium|not found|/usr/local|$FORBIDDEN_PATTERN" <<< "$DEPS"; then
+                      echo "::error::Forbidden or unresolved dynamic dependency in $LIB_PATH (for $PKG_NAME)"
+                      exit 1
+                    fi
+                    while IFS= read -r line; do
+                      [[ -z "${line// }" ]] && continue
+                      read -r tok1 tok2 tok3 _ <<< "$line"
+                      base="${tok1##*/}"
+                      if ! [[ "$base" =~ $LINUX_OS_BASELINE_RE ]]; then
+                        echo "::error::Disallowed dynamic dependency '$line' in $LIB_PATH (for $PKG_NAME; OCR extractor permits OS baseline only)"
+                        exit 1
+                      fi
+                      resolved=""
+                      if [[ "$tok2" == "=>" ]]; then
+                        resolved="$tok3"
+                      elif [[ "$tok1" == /* ]]; then
+                        resolved="$tok1"
+                      fi
+                      if [[ -n "$resolved" ]] && ! [[ "$resolved" =~ $LINUX_SYS_PATH_RE ]]; then
+                        echo "::error::Non-system library path '$resolved' in $LIB_PATH (for $PKG_NAME)"
+                        exit 1
+                      fi
+                    done <<< "$DEPS"
+                    ;;
                   ads-connector-*)
                     CONNECTORS_AUDITED=$((CONNECTORS_AUDITED + 1))
                     if grep -Eiq "$CONNECTOR_FORBIDDEN_PATTERN|$FORBIDDEN_PATTERN" <<< "$DEPS"; then
@@ -292,6 +324,56 @@ jobs:
             -o "$RUNNER_TEMP/ads-connectors-linux.adsbundle" \
             --generate-key-out "$RUNNER_TEMP/connector-keys" \
             --verify
+
+      - name: Cache pinned ONNX Runtime v1.20.1 (Linux)
+        id: cache-onnxruntime
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/angryscan-onnxruntime/1.20.1
+          key: onnxruntime-1.20.1-linux-x64
+
+      - name: Cache verified PaddleOCR ONNX models
+        id: cache-ocr-models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/angryscan-ocr-models
+          key: ocr-models-${{ hashFiles('angryscan-plugins/plugins/extractors/ads-extractor-ocr/MODEL_PROVENANCE.toml') }}
+
+      - name: Package and self-verify ads-extractor-ocr .adsbundle & run env-gated OCR tests (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ORT_LIB="$(cargo run -p xtask -- fetch-onnxruntime | sed -n 's/^onnxruntime_lib=//p' | tr -d '\r')"
+          if [[ -z "$ORT_LIB" || ! -f "$ORT_LIB" ]]; then
+            echo "::error::fetch-onnxruntime did not return a valid shared library path: '$ORT_LIB'"
+            exit 1
+          fi
+          ORT_LIB_DIR="$(dirname "$ORT_LIB")"
+
+          OCR_OUT="$(cargo run -p xtask -- fetch-ocr-models)"
+          echo "$OCR_OUT"
+          OCR_MODELS_DIR="$(printf '%s\n' "$OCR_OUT" | sed -n 's/.*model_dir=\([^ ]*\).*/\1/p' | tr -d '\r')"
+          if [[ -z "$OCR_MODELS_DIR" || ! -d "$OCR_MODELS_DIR" ]]; then
+            echo "::error::fetch-ocr-models did not return a valid model directory: '$OCR_MODELS_DIR'"
+            exit 1
+          fi
+
+          cargo run -p xtask -- bundle \
+            --plugin ads-extractor-ocr \
+            --companion "$ORT_LIB:libonnxruntime.so" \
+            --companion "$ADS_PDFIUM_LIB_DIR/libpdfium.so:libpdfium.so" \
+            --companion "$OCR_MODELS_DIR/det.onnx:det.onnx" \
+            --companion "$OCR_MODELS_DIR/rec.onnx:rec.onnx" \
+            --companion "$OCR_MODELS_DIR/rec_dict.txt:rec_dict.txt" \
+            --companion "$OCR_MODELS_DIR/cls.onnx:cls.onnx" \
+            -o "$RUNNER_TEMP/ads-extractor-ocr-linux.adsbundle" \
+            --generate-key-out "$RUNNER_TEMP/ocr-keys" \
+            --verify
+
+          ADS_OCR_MODELS_DIR="$OCR_MODELS_DIR" \
+          ADS_ONNXRUNTIME_LIB_DIR="$ORT_LIB_DIR" \
+          ADS_PDFIUM_LIB_DIR="$ADS_PDFIUM_LIB_DIR" \
+            cargo test -p ads-extractor-ocr -- --ignored
 
       - name: Smoke-test TUF static repository generation & verification (Linux)
         shell: bash
