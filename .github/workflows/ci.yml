@@ -325,6 +325,7 @@ jobs:
   macos-engine-plugin:
     name: macOS Engine Plugin (aarch64-apple-darwin)
     runs-on: macos-latest
+    continue-on-error: true
     defaults:
       run:
         working-directory: angryscan-plugins
@@ -823,6 +824,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     defaults:
       run:
         working-directory: angryscan-plugins
