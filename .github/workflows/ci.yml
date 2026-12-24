@@ -8,8 +8,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  # TODO(m3c-2): restore to "main" after angryscan#15 merges
-  ANGRYSCAN_REF: "feat/m3c-2-user-dicts-validators-and-tuf"
+  ANGRYSCAN_REF: "main"
   PDFIUM_TAG: "chromium/8206"
   PDFIUM_LINUX_X64_URL: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8206/pdfium-linux-x64.tgz"
   PDFIUM_LINUX_X64_SHA256: "d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89"
