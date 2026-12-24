@@ -152,6 +152,7 @@ impl ExtractorPlugin for LegacyOfficeExtractor {
             read_plan: ReadPlan::Full,
             limits: AntiBombLimits::default(),
             max_cpu_threads: 1,
+            ocr_available: false,
         };
         let _ = self.extract_stream_v2(host, source, &ctx, sink)?;
         Ok(())
@@ -944,6 +945,7 @@ mod tests {
             read_plan: ReadPlan::Full,
             limits: AntiBombLimits::default(),
             max_cpu_threads: 1,
+            ocr_available: false,
         };
 
         // 1. .doc (both CP1252 and UTF-16LE pieces + page break)

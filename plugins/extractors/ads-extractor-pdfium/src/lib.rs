@@ -172,6 +172,7 @@ impl ExtractorPlugin for PdfiumExtractor {
             read_plan: ReadPlan::Full,
             limits: ads_plugin_sdk::AntiBombLimits::default(),
             max_cpu_threads: 1,
+            ocr_available: false,
         };
         let _ = self.extract_stream_v2(host, source, &ctx, sink)?;
         Ok(())
@@ -227,6 +228,14 @@ impl ExtractorPlugin for PdfiumExtractor {
         } else {
             ctx.limits.max_expanded_bytes
         };
+
+        if ctx.ocr_available
+            && let Some(detail) =
+                preflight_check_ocr_escalation(&doc, &selected_indices, max_expanded, sink)?
+        {
+            return escalate_scanned_image_only(sink, detail);
+        }
+
         let mut cumulative_text_bytes = 0u64;
         let mut emitted_any_text = false;
         let mut emitted_initial_progress = false;
@@ -267,7 +276,7 @@ impl ExtractorPlugin for PdfiumExtractor {
                 sink.emit_progress(page_bytes, Some("pages"), done, Some(total_pages_u64))?;
             } else if emitted_any_text {
                 sink.emit_progress(0, Some("pages"), done, Some(total_pages_u64))?;
-            } else if image_probe == ImageProbe::NotFound {
+            } else if !ctx.ocr_available && image_probe == ImageProbe::NotFound {
                 image_probe = probe_page_for_images(&page, &|| sink.is_cancelled())?;
             }
         }
@@ -326,6 +335,9 @@ impl ExtractorPlugin for PdfiumExtractor {
         let page = load_page(&doc, page_idx)?;
         let reveal_budget = self.config.max_pdf_bytes.max(MIN_REVEAL_TEXT_BUDGET_BYTES);
         let text = extract_page_text(&page, page_idx, reveal_budget, &|| false)?;
+        if !has_meaningful_text(&text) {
+            return Ok(None);
+        }
         Ok(Some(ResolvedLocatorText {
             text,
             format: Some(String::from("pdf")),
@@ -461,6 +473,52 @@ enum ImageProbe {
     LimitExceeded,
 }
 
+fn should_escalate_for_ocr_preflight(has_text: bool, probe: ImageProbe) -> Option<&'static str> {
+    if has_text {
+        return None;
+    }
+    match probe {
+        ImageProbe::Found => Some("PDF contains textless page with image objects"),
+        ImageProbe::LimitExceeded => {
+            Some("PDF contains textless page exceeding image-inspection limits")
+        }
+        ImageProbe::NotFound => None,
+    }
+}
+
+fn preflight_check_ocr_escalation(
+    doc: &PdfDocument<'_>,
+    selected_indices: &[usize],
+    max_expanded: u64,
+    sink: &ExtractorSink<'_>,
+) -> SdkResult<Option<&'static str>> {
+    let mut preflight_text_bytes = 0u64;
+    for &page_idx in selected_indices {
+        if sink.is_cancelled() {
+            return Err(SdkError::io("extraction cancelled"));
+        }
+        let page = load_page(doc, page_idx)?;
+        let remaining_budget = max_expanded.saturating_sub(preflight_text_bytes);
+        let page_text =
+            extract_page_text(&page, page_idx, remaining_budget, &|| sink.is_cancelled())?;
+        if has_meaningful_text(&page_text) {
+            let page_bytes = u64::try_from(page_text.len()).unwrap_or(u64::MAX);
+            preflight_text_bytes = preflight_text_bytes.saturating_add(page_bytes);
+            if preflight_text_bytes > max_expanded {
+                return Err(SdkError::resource_limit(
+                    "extracted PDF text exceeds AntiBombLimits::max_expanded_bytes",
+                ));
+            }
+        } else {
+            let probe = probe_page_for_images(&page, &|| sink.is_cancelled())?;
+            if let Some(detail) = should_escalate_for_ocr_preflight(false, probe) {
+                return Ok(Some(detail));
+            }
+        }
+    }
+    Ok(None)
+}
+
 struct ObjectInspectBudget<'a> {
     remaining: usize,
     visited: usize,
@@ -481,6 +539,17 @@ impl ObjectInspectBudget<'_> {
     }
 }
 
+fn escalate_scanned_image_only(
+    sink: &mut ExtractorSink<'_>,
+    detail: &str,
+) -> SdkResult<ExtractOutcome> {
+    sink.escalate(ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY, detail)?;
+    Ok(ExtractOutcome::Escalate {
+        reason_code: ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY,
+        detail: String::from(detail),
+    })
+}
+
 fn finish_textless_pdf_outcome(
     sink: &mut ExtractorSink<'_>,
     image_probe: ImageProbe,
@@ -490,12 +559,7 @@ fn finish_textless_pdf_outcome(
 ) -> SdkResult<ExtractOutcome> {
     match image_probe {
         ImageProbe::Found => {
-            let detail = "PDF contains image objects with no extractable text";
-            sink.escalate(ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY, detail)?;
-            Ok(ExtractOutcome::Escalate {
-                reason_code: ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY,
-                detail: String::from(detail),
-            })
+            escalate_scanned_image_only(sink, "PDF contains image objects with no extractable text")
         }
         ImageProbe::LimitExceeded => {
             let detail = "PDF page object graph exceeds image-inspection limits";
@@ -793,8 +857,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        MAX_XOBJECT_FORM_DEPTH, PdfiumExtractor, has_meaningful_text, push_decoded_codepoint,
-        select_page_indices,
+        ImageProbe, MAX_XOBJECT_FORM_DEPTH, PdfiumExtractor, has_meaningful_text,
+        push_decoded_codepoint, select_page_indices, should_escalate_for_ocr_preflight,
     };
 
     fn pdfium_lib_dir() -> Option<String> {
@@ -862,6 +926,16 @@ mod tests {
         read_plan: ReadPlan,
         limits: AntiBombLimits,
     ) -> SdkResult<(ExtractOutcome, RecordingSink)> {
+        run_extract_with_ocr(plugin, pdf_bytes, read_plan, limits, false)
+    }
+
+    fn run_extract_with_ocr(
+        plugin: &PdfiumExtractor,
+        pdf_bytes: Vec<u8>,
+        read_plan: ReadPlan,
+        limits: AntiBombLimits,
+        ocr_available: bool,
+    ) -> SdkResult<(ExtractOutcome, RecordingSink)> {
         let host = HostContext::empty();
         let mut src_ops = MemSource::new(pdf_bytes);
         let mut src = ExtractorSource::new(&mut src_ops);
@@ -874,6 +948,7 @@ mod tests {
             read_plan,
             limits,
             max_cpu_threads: 1,
+            ocr_available,
         };
         let outcome = plugin.extract_stream_v2(&host, &mut src, &ctx, &mut sink)?;
         Ok((outcome, sink_ops))
@@ -1796,6 +1871,246 @@ mod tests {
             mixed_sink_ops.chunks[0]
                 .text
                 .contains("MixedText-5111-1111")
+        );
+    }
+
+    fn build_hybrid_pdf_with_deep_form_page(text_page_cmd: &str, form_depth: usize) -> Vec<u8> {
+        let mut builder = TestPdfBuilder::new();
+        // 1: Catalog, 2: Pages, 3: Font, 4: Image XObject
+        builder.push_obj(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        builder.push_obj(b"2 0 obj\n<< /Type /Pages /Kids [5 0 R 6 0 R] /Count 2 >>\nendobj\n");
+        builder
+            .push_obj(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+        let image_id = builder.push_stream_obj(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            b"\xFF",
+        );
+
+        // 5: Page 1 (digital text)
+        builder.push_obj(
+            b"5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>\nendobj\n",
+        );
+        // 6: Page 2 (textless page referencing nested Form XObject chain starting at obj 9)
+        builder.push_obj(
+            b"6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Fm1 9 0 R >> >> /Contents 8 0 R >>\nendobj\n",
+        );
+        // 7: Page 1 content stream
+        builder.push_stream_obj("", text_page_cmd.as_bytes());
+        // 8: Page 2 content stream
+        builder.push_stream_obj("", b"q /Fm1 Do Q");
+
+        // 9..=(8 + form_depth): chain of Form XObjects ending in image_id
+        for level in 0..form_depth {
+            let next_id = if level + 1 == form_depth {
+                image_id
+            } else {
+                10 + level
+            };
+            let (child_res, child_stream) = if level + 1 == form_depth {
+                (
+                    format!("/Im1 {next_id} 0 R"),
+                    b"q 200 0 0 200 72 400 cm /Im1 Do Q".as_slice(),
+                )
+            } else {
+                (format!("/Fm1 {next_id} 0 R"), b"q /Fm1 Do Q".as_slice())
+            };
+            let dict = format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << {child_res} >> >>"
+            );
+            builder.push_stream_obj(&dict, child_stream);
+        }
+
+        builder.finish(None)
+    }
+
+    #[test]
+    fn hybrid_pdf_escalates_when_ocr_available_and_completes_when_unavailable() {
+        let plugin = init_test_plugin();
+        let hybrid_pdf = build_multipage_scanned_pdf(
+            &[false, true],
+            &[(0, " BT /F1 12 Tf 72 700 Td (PageOneDigitalSecret) Tj ET")],
+        );
+
+        // ocr_available = true -> immediate ScannedImageOnly escalation before any chunk/progress
+        let (ocr_outcome, ocr_sink) = run_extract_with_ocr(
+            &plugin,
+            hybrid_pdf.clone(),
+            ReadPlan::Full,
+            AntiBombLimits::default(),
+            true,
+        )
+        .expect("hybrid pdf with ocr_available=true should escalate cleanly");
+        assert!(
+            matches!(
+                ocr_outcome,
+                ExtractOutcome::Escalate {
+                    reason_code: ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY,
+                    ..
+                }
+            ),
+            "expected ScannedImageOnly escalation, got {ocr_outcome:?}"
+        );
+        assert_eq!(
+            ocr_sink.escalated.as_ref().map(|(code, _)| *code),
+            Some(ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY)
+        );
+        assert_eq!(ocr_sink.chunks.len(), 0);
+        assert_eq!(ocr_sink.progress_events.len(), 0);
+
+        // ocr_available = false -> Completed with page 1 digital text
+        let (no_ocr_outcome, no_ocr_sink) = run_extract_with_ocr(
+            &plugin,
+            hybrid_pdf,
+            ReadPlan::Full,
+            AntiBombLimits::default(),
+            false,
+        )
+        .expect("hybrid pdf with ocr_available=false should extract digital page");
+        assert_eq!(
+            no_ocr_outcome,
+            ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: Some(String::from("pdf")),
+            }
+        );
+        assert!(no_ocr_sink.escalated.is_none());
+        assert_eq!(no_ocr_sink.chunks.len(), 1);
+        assert_eq!(no_ocr_sink.chunks[0].page, Some(1));
+        assert!(no_ocr_sink.chunks[0].text.contains("PageOneDigitalSecret"));
+    }
+
+    #[test]
+    fn hybrid_pdf_with_object_limit_exceeded_escalates_scanned_when_ocr_available() {
+        let plugin = init_test_plugin();
+        let hybrid_deep_pdf = build_hybrid_pdf_with_deep_form_page(
+            "BT /F1 12 Tf 72 700 Td (PageOneText) Tj ET",
+            MAX_XOBJECT_FORM_DEPTH + 2,
+        );
+
+        let (outcome, sink_ops) = run_extract_with_ocr(
+            &plugin,
+            hybrid_deep_pdf,
+            ReadPlan::Full,
+            AntiBombLimits::default(),
+            true,
+        )
+        .expect("hybrid pdf with LimitExceeded and ocr_available=true should escalate");
+        assert!(
+            matches!(
+                outcome,
+                ExtractOutcome::Escalate {
+                    reason_code: ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY,
+                    ..
+                }
+            ),
+            "expected ScannedImageOnly escalation on LimitExceeded, got {outcome:?}"
+        );
+        assert_eq!(
+            sink_ops.escalated.as_ref().map(|(code, _)| *code),
+            Some(ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY)
+        );
+        assert_eq!(sink_ops.chunks.len(), 0);
+        assert_eq!(sink_ops.progress_events.len(), 0);
+    }
+
+    #[test]
+    fn resolve_locator_text_returns_none_for_blank_and_scanned_pages() {
+        let plugin = init_test_plugin();
+        let pdf_bytes = build_multipage_scanned_pdf(
+            &[false, false, false, true],
+            &[
+                (0, " BT /F1 12 Tf 72 700 Td (DigitalRevealToken) Tj ET"),
+                (2, " BT /F1 12 Tf 72 700 Td (   \\001) Tj ET"),
+            ],
+        );
+
+        let host = HostContext::empty();
+        // Page 1: digital text -> Some(...)
+        let mut src_ops_1 = MemSource::new(pdf_bytes.clone());
+        let mut src_1 = ExtractorSource::new(&mut src_ops_1);
+        let page1 = plugin
+            .resolve_locator_text(
+                &host,
+                &mut src_1,
+                &[LocatorSegment::DocumentPage { page: 1 }],
+            )
+            .expect("resolve page 1")
+            .expect("page 1 should resolve text");
+        assert!(page1.text.contains("DigitalRevealToken"));
+
+        // Page 2 (blank), Page 3 (whitespace/control only), Page 4 (scanned image) -> None
+        for page_num in [2u32, 3, 4] {
+            let mut src_ops = MemSource::new(pdf_bytes.clone());
+            let mut src = ExtractorSource::new(&mut src_ops);
+            let resolved = plugin
+                .resolve_locator_text(
+                    &host,
+                    &mut src,
+                    &[LocatorSegment::DocumentPage { page: page_num }],
+                )
+                .expect("resolve_locator_text should succeed");
+            assert!(
+                resolved.is_none(),
+                "page {page_num} has no meaningful text and must return Ok(None), got {resolved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ocr_preflight_decision_handles_text_and_image_probes() {
+        assert!(should_escalate_for_ocr_preflight(true, ImageProbe::NotFound).is_none());
+        assert!(should_escalate_for_ocr_preflight(true, ImageProbe::Found).is_none());
+        assert!(should_escalate_for_ocr_preflight(true, ImageProbe::LimitExceeded).is_none());
+        assert!(should_escalate_for_ocr_preflight(false, ImageProbe::NotFound).is_none());
+        assert!(should_escalate_for_ocr_preflight(false, ImageProbe::Found).is_some());
+        assert!(should_escalate_for_ocr_preflight(false, ImageProbe::LimitExceeded).is_some());
+
+        assert!(!has_meaningful_text("   \t\r\n\u{200B}\u{FEFF}"));
+        assert!(has_meaningful_text("  42 "));
+    }
+
+    #[test]
+    fn digital_pdf_with_ocr_available_completes_without_double_budget_charge() {
+        let plugin = init_test_plugin();
+        let pdf_bytes = build_pdf_with_pages(
+            &[
+                "BT /F1 12 Tf 72 700 Td (DigitalPageOne-1234567890) Tj ET",
+                "",
+                "BT /F1 12 Tf 72 700 Td (DigitalPageThree-0987654321) Tj ET",
+            ],
+            false,
+        );
+        // Set max_expanded_bytes large enough for the PDF size and 1x extracted text,
+        // confirming preflight + emit pass does not double-charge the budget.
+        let limits = AntiBombLimits {
+            max_expanded_bytes: (pdf_bytes.len() as u64) + 64,
+            ..AntiBombLimits::default()
+        };
+        let (outcome, sink_ops) =
+            run_extract_with_ocr(&plugin, pdf_bytes, ReadPlan::Full, limits, true)
+                .expect("digital + blank pdf with ocr_available=true should complete");
+        assert_eq!(
+            outcome,
+            ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: Some(String::from("pdf")),
+            }
+        );
+        assert!(sink_ops.escalated.is_none());
+        assert_eq!(sink_ops.chunks.len(), 2);
+        assert_eq!(sink_ops.chunks[0].page, Some(1));
+        assert!(
+            sink_ops.chunks[0]
+                .text
+                .contains("DigitalPageOne-1234567890")
+        );
+        assert_eq!(sink_ops.chunks[1].page, Some(3));
+        assert!(
+            sink_ops.chunks[1]
+                .text
+                .contains("DigitalPageThree-0987654321")
         );
     }
 }
