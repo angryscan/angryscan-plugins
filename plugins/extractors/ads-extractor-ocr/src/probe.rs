@@ -127,7 +127,7 @@ fn has_container_or_non_pdf_magic_at_zero(head: &[u8]) -> bool {
         || head.starts_with(OLE2_MAGIC)
         || head.starts_with(GZIP_MAGIC)
         || head.starts_with(ZSTD_MAGIC)
-        || head.starts_with(BZIP2_MAGIC)
+        || (head.len() >= 4 && head.starts_with(BZIP2_MAGIC) && (b'1'..=b'9').contains(&head[3]))
         || head.starts_with(SEVENZ_MAGIC)
         || head.starts_with(RAR4_MAGIC)
         || head.starts_with(RAR5_MAGIC)
@@ -160,7 +160,13 @@ fn find_pdf_version_header(buf: &[u8]) -> Option<usize> {
             && window[6] == b'.'
             && window[7].is_ascii_digit()
         {
-            return Some(idx);
+            let next_ok = match buf.get(idx + 8) {
+                None => true,
+                Some(&b) => matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20 | b'%'),
+            };
+            if next_ok {
+                return Some(idx);
+            }
         }
     }
     None
@@ -169,12 +175,7 @@ fn find_pdf_version_header(buf: &[u8]) -> Option<usize> {
 fn has_conflicting_pdf_hints(extension: Option<&str>, mime_hint: Option<&str>) -> bool {
     if let Some(ext) = extension {
         let trimmed = ext.trim().trim_start_matches('.');
-        if !trimmed.is_empty()
-            && !trimmed.eq_ignore_ascii_case("pdf")
-            && !trimmed.eq_ignore_ascii_case("bin")
-            && !trimmed.eq_ignore_ascii_case("dat")
-            && !trimmed.eq_ignore_ascii_case("tmp")
-        {
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("pdf") {
             return true;
         }
     }
@@ -192,6 +193,14 @@ fn has_conflicting_pdf_hints(extension: Option<&str>, mime_hint: Option<&str>) -
 
 fn is_text_or_markup_prefix(prefix: &[u8]) -> bool {
     let stripped = prefix.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(prefix);
+    // Reject markup / JSON prefixes before checking for binary control bytes.
+    let trimmed_start = stripped
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &stripped[idx..]);
+    if matches!(trimmed_start.first(), Some(b'<' | b'{' | b'[')) {
+        return true;
+    }
     // Allow pure whitespace / NUL preamble (common in real-world PDFs).
     if stripped
         .iter()
@@ -216,7 +225,7 @@ pub fn is_safe_pdf_magic(head: &[u8], extension: Option<&str>, mime_hint: Option
     let Some(offset) = find_pdf_version_header(head) else {
         return false;
     };
-    if offset == 0 {
+    if offset == 0 || head[..offset].iter().all(u8::is_ascii_whitespace) {
         return true;
     }
     if has_conflicting_pdf_hints(extension, mime_hint) {

@@ -80,7 +80,7 @@ where
 
     loop {
         if is_cancelled() {
-            return Err(SdkError::io("extraction cancelled"));
+            return Err(SdkError::cancelled("extraction cancelled"));
         }
         let n = if use_random_access {
             source.read_at(offset, &mut buf)?
@@ -462,18 +462,11 @@ pub(crate) fn tiff_samples_to_rgb8(
     Ok(out)
 }
 
-pub(crate) fn decode_tiff_page_checked(
+fn decode_current_tiff_page_checked(
     decoder: &mut TiffDecoder<Cursor<&[u8]>>,
     page_idx: usize,
     cfg: &OcrConfig,
 ) -> SdkResult<Option<RgbImage>> {
-    decoder.seek_to_image(page_idx).map_err(|err| {
-        map_tiff_error(
-            &format!("failed to seek to TIFF page {}", page_idx + 1),
-            &err,
-        )
-    })?;
-
     let (width, height) = decoder
         .dimensions()
         .map_err(|err| map_tiff_error("failed to read TIFF page dimensions", &err))?;
@@ -509,6 +502,21 @@ pub(crate) fn decode_tiff_page_checked(
     Ok(Some(rgb))
 }
 
+pub(crate) fn decode_tiff_page_checked(
+    decoder: &mut TiffDecoder<Cursor<&[u8]>>,
+    page_idx: usize,
+    cfg: &OcrConfig,
+) -> SdkResult<Option<RgbImage>> {
+    decoder.seek_to_image(page_idx).map_err(|err| {
+        map_tiff_error(
+            &format!("failed to seek to TIFF page {}", page_idx + 1),
+            &err,
+        )
+    })?;
+
+    decode_current_tiff_page_checked(decoder, page_idx, cfg)
+}
+
 /// Extracts text from a single-page raster image or multi-page TIFF using the lazy OCR pipeline.
 pub fn extract_raster_stream<F>(
     bytes: &[u8],
@@ -532,7 +540,7 @@ where
     }
 
     if sink.is_cancelled() {
-        return Err(SdkError::io("extraction cancelled"));
+        return Err(SdkError::cancelled("extraction cancelled"));
     }
 
     let Some(rgb) = decode_single_raster_checked(bytes, fmt, cfg)? else {
@@ -601,7 +609,7 @@ where
 
     for (step, &page_idx) in selected_indices.iter().enumerate() {
         if sink.is_cancelled() {
-            return Err(SdkError::io("extraction cancelled"));
+            return Err(SdkError::cancelled("extraction cancelled"));
         }
 
         let done = u64::try_from(step + 1).unwrap_or(u64::MAX);
@@ -664,18 +672,22 @@ where
 
     let rgb_opt = if fmt == OcrFormat::Tiff {
         let page_idx = usize::try_from(page_1_based - 1).unwrap_or(usize::MAX);
-        let Some(target_count) = page_idx.checked_add(1) else {
-            return Ok(None);
-        };
-        let limits = build_tiff_limits(cfg.max_image_pixels);
-        let (available_pages, _) = count_tiff_pages(bytes, target_count, limits.clone())?;
-        if page_idx >= available_pages {
+        if page_idx >= cfg.max_pages {
             return Ok(None);
         }
+        let limits = build_tiff_limits(cfg.max_image_pixels);
         let mut decoder = TiffDecoder::new(Cursor::new(bytes))
             .map_err(|err| map_tiff_error("failed to open TIFF for reveal", &err))?
             .with_limits(limits);
-        decode_tiff_page_checked(&mut decoder, page_idx, cfg)?
+        for _ in 0..page_idx {
+            if !decoder.more_images() {
+                return Ok(None);
+            }
+            decoder
+                .next_image()
+                .map_err(|err| map_tiff_error("failed to advance TIFF IFD for reveal", &err))?;
+        }
+        decode_current_tiff_page_checked(&mut decoder, page_idx, cfg)?
     } else {
         if page_1_based != 1 {
             return Ok(None);

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use ads_plugin::native_abi::ADS_SKIP_REASON_ENCRYPTED;
 use ads_plugin_sdk::{
-    ChildStream, ExtractContext, ExtractOutcome, ExtractorSink, LocatorSegment,
-    ResolvedLocatorText, SdkError, SdkResult,
+    AntiBombLimits, ChildStream, ExtractContext, ExtractOutcome, ExtractorSink, LocatorSegment,
+    ReadPlan, ResolvedLocatorText, SdkError, SdkResult,
 };
 use image::{Rgb, RgbImage};
 use pdfium_render::prelude::{
@@ -177,20 +177,20 @@ fn sanitize_single_attachment_name(raw: &str, idx: usize) -> String {
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
             continue;
         }
-        // Strip leading Windows drive prefix like "C:" from the first segment.
-        let seg_bytes = trimmed.as_bytes();
-        if parts.is_empty()
-            && seg_bytes.len() >= 2
-            && seg_bytes[0].is_ascii_alphabetic()
-            && seg_bytes[1] == b':'
-        {
-            let rest = trimmed[2..].trim();
-            if !rest.is_empty() && rest != "." && rest != ".." {
-                parts.push(rest);
+        let mut current = trimmed;
+        if parts.is_empty() {
+            // Strip repeated leading Windows drive prefixes like "C:D:" from the first segment.
+            while current.len() >= 2
+                && current.as_bytes()[0].is_ascii_alphabetic()
+                && current.as_bytes()[1] == b':'
+            {
+                current = current[2..].trim();
             }
-            continue;
+            if current.is_empty() || current == "." || current == ".." {
+                continue;
+            }
         }
-        parts.push(trimmed);
+        parts.push(current);
     }
 
     if parts.is_empty() {
@@ -230,6 +230,47 @@ pub fn sanitize_and_dedup_attachment_names(raw_names: &[String]) -> Vec<String> 
     out
 }
 
+/// Planned page selection and `/EmbeddedFiles` emission decision for a PDF stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PdfExtractionPlan {
+    pub selected_indices: Vec<usize>,
+    pub estimated: bool,
+    pub emit_embedded_files: bool,
+}
+
+pub(crate) fn plan_pdf_extraction(
+    total_pages: usize,
+    max_pages: usize,
+    read_plan: ReadPlan,
+) -> PdfExtractionPlan {
+    let effective_pages = total_pages.min(max_pages);
+    let selected_indices = select_page_indices(effective_pages, read_plan);
+    let estimated = selected_indices.len() < total_pages;
+    let emit_embedded_files = matches!(read_plan, ReadPlan::Full);
+    PdfExtractionPlan {
+        selected_indices,
+        estimated,
+        emit_embedded_files,
+    }
+}
+
+pub(crate) fn check_expansion_ratio(
+    expanded_bytes: u64,
+    compressed_bytes: u64,
+    max_expansion_ratio: u64,
+    min_ratio_check_bytes: u64,
+) -> SdkResult<()> {
+    if max_expansion_ratio > 0 && expanded_bytes >= min_ratio_check_bytes {
+        let ratio = expanded_bytes / compressed_bytes.max(1);
+        if ratio > max_expansion_ratio {
+            return Err(SdkError::resource_limit(format!(
+                "PDF embedded files expansion ratio ({ratio}x) exceeds AntiBombLimits::max_expansion_ratio ({max_expansion_ratio}x)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Hybrid PDF extraction: emits native text directly when present, OCRs scanned/image pages,
 /// and streams `/EmbeddedFiles` attachments as `ChildStream`s.
 pub fn extract_pdf_stream<F>(
@@ -244,7 +285,7 @@ where
     F: Fn() -> SdkResult<Arc<OcrPipeline>>,
 {
     if sink.is_cancelled() {
-        return Err(SdkError::io("extraction cancelled"));
+        return Err(SdkError::cancelled("extraction cancelled"));
     }
 
     let pdfium_guard = pdfium
@@ -266,9 +307,7 @@ where
     };
 
     let total_pages = usize::try_from(doc.pages().len()).unwrap_or(0);
-    let effective_pages = total_pages.min(cfg.max_pages);
-    let selected_indices = select_page_indices(effective_pages, ctx.read_plan);
-    let estimated = selected_indices.len() < total_pages;
+    let plan = plan_pdf_extraction(total_pages, cfg.max_pages, ctx.read_plan);
     let total_pages_u64 = u64::try_from(total_pages).unwrap_or(u64::MAX);
 
     let max_expanded = if ctx.limits.max_expanded_bytes == 0 {
@@ -280,9 +319,9 @@ where
     let mut cumulative_bytes = 0u64;
     let mut emitted_any_text = false;
 
-    for (step, &page_idx) in selected_indices.iter().enumerate() {
+    for (step, &page_idx) in plan.selected_indices.iter().enumerate() {
         if sink.is_cancelled() {
-            return Err(SdkError::io("extraction cancelled"));
+            return Err(SdkError::cancelled("extraction cancelled"));
         }
 
         let page = load_page(&doc, page_idx)?;
@@ -327,7 +366,7 @@ where
         }
     }
 
-    if !estimated {
+    if plan.emit_embedded_files {
         let compressed_bytes = u64::try_from(pdf_bytes.len()).unwrap_or(u64::MAX);
         emit_embedded_files(
             &doc,
@@ -341,7 +380,7 @@ where
     }
 
     Ok(ExtractOutcome::Completed {
-        estimated,
+        estimated: plan.estimated,
         encoding: if emitted_any_text {
             Some(String::from("utf-8"))
         } else {
@@ -412,7 +451,7 @@ fn collect_attachment_names(
 
     for i in 0..count {
         if usize::from(i) % ATTACHMENT_CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
-            return Err(SdkError::io("extraction cancelled"));
+            return Err(SdkError::cancelled("extraction cancelled"));
         }
         if let Ok(att) = attachments.get(i) {
             raw_names.push(att.name());
@@ -446,7 +485,7 @@ fn emit_embedded_files(
 
     for (att_idx, clean_name) in named {
         if sink.is_cancelled() {
-            return Err(SdkError::io("extraction cancelled"));
+            return Err(SdkError::cancelled("extraction cancelled"));
         }
 
         let Ok(att) = attachments.get(att_idx) else {
@@ -467,6 +506,13 @@ fn emit_embedded_files(
                 "PDF embedded file '{clean_name}' ({att_len} bytes) exceeds byte budget"
             )));
         }
+        let projected = cumulative_bytes.saturating_add(att_len);
+        check_expansion_ratio(
+            projected,
+            compressed_pdf_bytes,
+            ctx.limits.max_expansion_ratio,
+            ctx.limits.min_ratio_check_bytes,
+        )?;
 
         let data = att.save_to_bytes().map_err(|err| {
             SdkError::io(format!(
@@ -480,17 +526,12 @@ fn emit_embedded_files(
                 "PDF embedded files exceed AntiBombLimits::max_expanded_bytes",
             ));
         }
-        if ctx.limits.max_expansion_ratio > 0
-            && *cumulative_bytes >= ctx.limits.min_ratio_check_bytes
-        {
-            let ratio = *cumulative_bytes / compressed_pdf_bytes.max(1);
-            if ratio > ctx.limits.max_expansion_ratio {
-                return Err(SdkError::resource_limit(format!(
-                    "PDF embedded files expansion ratio ({ratio}x) exceeds AntiBombLimits::max_expansion_ratio ({}x)",
-                    ctx.limits.max_expansion_ratio
-                )));
-            }
-        }
+        check_expansion_ratio(
+            *cumulative_bytes,
+            compressed_pdf_bytes,
+            ctx.limits.max_expansion_ratio,
+            ctx.limits.min_ratio_check_bytes,
+        )?;
 
         let mut child = sink.open_child_stream_v2(
             &clean_name,
@@ -553,6 +594,11 @@ where
         }));
     }
 
+    let probe = probe_page_for_images(&page, &|| false)?;
+    if probe == ImageProbe::NotFound {
+        return Ok(None);
+    }
+
     let Some(ocr_text) = render_and_ocr_page(&page, cfg, &get_ocr, &|| false)? else {
         return Ok(None);
     };
@@ -598,6 +644,8 @@ pub fn resolve_pdf_archive_entry(
         return Ok(());
     };
 
+    let limits = AntiBombLimits::default();
+    let compressed_pdf_bytes = u64::try_from(pdf_bytes.len()).unwrap_or(u64::MAX);
     let att_len = u64::try_from(att.len()).unwrap_or(u64::MAX);
     if att_len > cfg.max_pdf_bytes {
         out_child.abort();
@@ -605,6 +653,15 @@ pub fn resolve_pdf_archive_entry(
             "PDF embedded file '{entry_path}' ({att_len} bytes) exceeds max_pdf_bytes ({})",
             cfg.max_pdf_bytes
         )));
+    }
+    if let Err(err) = check_expansion_ratio(
+        att_len,
+        compressed_pdf_bytes,
+        limits.max_expansion_ratio,
+        limits.min_ratio_check_bytes,
+    ) {
+        out_child.abort();
+        return Err(err);
     }
 
     let data = att.save_to_bytes().map_err(|err| {
@@ -619,6 +676,15 @@ pub fn resolve_pdf_archive_entry(
             "PDF embedded file '{entry_path}' decompressed size ({actual_len} bytes) exceeds max_pdf_bytes ({})",
             cfg.max_pdf_bytes
         )));
+    }
+    if let Err(err) = check_expansion_ratio(
+        actual_len,
+        compressed_pdf_bytes,
+        limits.max_expansion_ratio,
+        limits.min_ratio_check_bytes,
+    ) {
+        out_child.abort();
+        return Err(err);
     }
     if let Err(err) = out_child.write(&data) {
         out_child.abort();
@@ -680,7 +746,7 @@ fn extract_page_text(
 
     for (idx, ch) in text_page.chars().iter().enumerate() {
         if idx % TEXT_CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
-            return Err(SdkError::io("extraction cancelled"));
+            return Err(SdkError::cancelled("extraction cancelled"));
         }
         let code = ch.unicode_value();
         push_decoded_codepoint(&mut out, &mut pending_high_surrogate, code, || {
@@ -771,7 +837,7 @@ struct ObjectInspectBudget<'a> {
 impl ObjectInspectBudget<'_> {
     fn consume(&mut self) -> SdkResult<bool> {
         if self.visited % OBJECT_CANCEL_CHECK_INTERVAL == 0 && (self.is_cancelled)() {
-            return Err(SdkError::io("extraction cancelled"));
+            return Err(SdkError::cancelled("extraction cancelled"));
         }
         let Some(next) = self.remaining.checked_sub(1) else {
             return Ok(false);

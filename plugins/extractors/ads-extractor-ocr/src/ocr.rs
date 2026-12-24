@@ -30,8 +30,12 @@ pub const CLS_INPUT_HEIGHT: u32 = 80;
 pub const CLS_INPUT_WIDTH: u32 = 160;
 /// Text recognizer input height.
 pub const REC_IMAGE_HEIGHT: u32 = 48;
+/// Text recognizer minimum input width (right-padded with zeros to prevent CNN width collapse).
+pub const REC_MIN_WIDTH: u32 = 32;
 /// Text recognizer maximum input width.
 pub const REC_MAX_WIDTH: u32 = 1280;
+/// Maximum number of detected text box candidates retained per page before reading-order sort.
+pub const MAX_DET_CANDIDATES: usize = 1_000;
 
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
@@ -162,7 +166,7 @@ impl OcrPipeline {
             return Ok(String::new());
         }
         if is_cancelled() {
-            return Err(SdkError::io("OCR extraction cancelled"));
+            return Err(SdkError::cancelled("OCR extraction cancelled"));
         }
 
         let boxes = self.detect_boxes(img)?;
@@ -173,7 +177,7 @@ impl OcrPipeline {
         let mut lines = Vec::with_capacity(boxes.len());
         for (idx, bbox) in boxes.iter().enumerate() {
             if idx % CROP_CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
-                return Err(SdkError::io("OCR extraction cancelled"));
+                return Err(SdkError::cancelled("OCR extraction cancelled"));
             }
 
             let mut crop = crop_rgb(img, *bbox);
@@ -417,6 +421,8 @@ fn build_ocr_cpu_session(
         .map_err(|err| SdkError::io(format!("failed to disable intra-op spinning: {err}")))?
         .with_config_entry("session.inter_op.allow_spinning", "0")
         .map_err(|err| SdkError::io(format!("failed to disable inter-op spinning: {err}")))?
+        .with_config_entry("session.disable_prepacking", "1")
+        .map_err(|err| SdkError::io(format!("failed to disable ORT weight prepacking: {err}")))?
         .commit_from_file(model_path)
         .map_err(|err| {
             SdkError::io(format!(
@@ -505,16 +511,16 @@ fn preprocess_cls(crop: &RgbImage) -> Array4<f32> {
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn preprocess_rec(crop: &RgbImage) -> Array4<f32> {
+pub(crate) fn preprocess_rec(crop: &RgbImage) -> Array4<f32> {
     let aspect = crop.width().max(1) as f32 / crop.height().max(1) as f32;
     let target_w = ((REC_IMAGE_HEIGHT as f32 * aspect).ceil() as u32).clamp(1, REC_MAX_WIDTH);
     let resized = resize(crop, target_w, REC_IMAGE_HEIGHT, FilterType::Triangle);
 
     let h = REC_IMAGE_HEIGHT as usize;
-    let w = target_w as usize;
-    let mut tensor = Array4::<f32>::zeros((1, 3, h, w));
+    let tensor_w = target_w.max(REC_MIN_WIDTH) as usize;
+    let mut tensor = Array4::<f32>::zeros((1, 3, h, tensor_w));
     for y in 0..h {
-        for x in 0..w {
+        for x in 0..(target_w as usize) {
             let px = resized.get_pixel(x as u32, y as u32);
             for c in 0..3 {
                 tensor[[0, c, y, x]] = (f32::from(px[c]) / 255.0 - 0.5) / 0.5;
@@ -559,7 +565,7 @@ pub fn dbnet_postprocess(
 
     let mut visited = vec![false; map_len];
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
-    let mut boxes = Vec::new();
+    let mut candidates: Vec<(TextBox, f32)> = Vec::new();
 
     let scale_x = orig_w as f32 / map_w as f32;
     let scale_y = orig_h as f32 / map_h as f32;
@@ -596,7 +602,10 @@ pub fn dbnet_postprocess(
                 for ny in y_lo..=y_hi {
                     for nx in x_lo..=x_hi {
                         let nidx = ny * map_w + nx;
-                        if !visited[nidx] && prob_map[nidx] > DET_THRESH {
+                        if !visited[nidx]
+                            && prob_map[nidx].is_finite()
+                            && prob_map[nidx] > DET_THRESH
+                        {
                             visited[nidx] = true;
                             queue.push_back((nx, ny));
                         }
@@ -622,41 +631,74 @@ pub fn dbnet_postprocess(
                 continue;
             }
 
-            let bw = (max_x - min_x + 1) as f32;
-            let bh = (max_y - min_y + 1) as f32;
-            let perimeter = 2.0 * (bw + bh);
-            let expand = if perimeter > 0.0 {
-                (bw * bh * UNCLIP_RATIO) / perimeter
-            } else {
-                0.0
-            };
-
-            let x0_f = ((min_x as f32 - expand) * scale_x)
-                .floor()
-                .clamp(0.0, orig_w as f32);
-            let y0_f = ((min_y as f32 - expand) * scale_y)
-                .floor()
-                .clamp(0.0, orig_h as f32);
-            let x1_f = (((max_x + 1) as f32 + expand) * scale_x)
-                .ceil()
-                .clamp(0.0, orig_w as f32);
-            let y1_f = (((max_y + 1) as f32 + expand) * scale_y)
-                .ceil()
-                .clamp(0.0, orig_h as f32);
-
-            let x0 = x0_f as u32;
-            let y0 = y0_f as u32;
-            let x1 = x1_f as u32;
-            let y1 = y1_f as u32;
-
-            if x1.saturating_sub(x0) >= MIN_BOX_DIM_PX && y1.saturating_sub(y0) >= MIN_BOX_DIM_PX {
-                boxes.push(TextBox { x0, y0, x1, y1 });
+            if let Some(bbox) =
+                unclip_and_rescale_box(min_x, max_x, min_y, max_y, scale_x, scale_y, orig_w, orig_h)
+            {
+                candidates.push((bbox, mean_score));
             }
         }
     }
 
+    if candidates.len() > MAX_DET_CANDIDATES {
+        candidates.sort_by(|(a_box, a_score), (b_box, b_score)| {
+            b_score
+                .total_cmp(a_score)
+                .then_with(|| a_box.y0.cmp(&b_box.y0))
+                .then_with(|| a_box.x0.cmp(&b_box.x0))
+                .then_with(|| a_box.y1.cmp(&b_box.y1))
+                .then_with(|| a_box.x1.cmp(&b_box.x1))
+        });
+        candidates.truncate(MAX_DET_CANDIDATES);
+    }
+
+    let mut boxes: Vec<TextBox> = candidates.into_iter().map(|(bbox, _)| bbox).collect();
     sort_boxes_reading_order(&mut boxes);
     boxes
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn unclip_and_rescale_box(
+    min_x: usize,
+    max_x: usize,
+    min_y: usize,
+    max_y: usize,
+    scale_x: f32,
+    scale_y: f32,
+    orig_w: u32,
+    orig_h: u32,
+) -> Option<TextBox> {
+    let bw = (max_x - min_x + 1) as f32;
+    let bh = (max_y - min_y + 1) as f32;
+    let perimeter = 2.0 * (bw + bh);
+    let expand = if perimeter > 0.0 {
+        (bw * bh * UNCLIP_RATIO) / perimeter
+    } else {
+        0.0
+    };
+
+    let x0 = ((min_x as f32 - expand) * scale_x)
+        .floor()
+        .clamp(0.0, orig_w as f32) as u32;
+    let y0 = ((min_y as f32 - expand) * scale_y)
+        .floor()
+        .clamp(0.0, orig_h as f32) as u32;
+    let x1 = (((max_x + 1) as f32 + expand) * scale_x)
+        .ceil()
+        .clamp(0.0, orig_w as f32) as u32;
+    let y1 = (((max_y + 1) as f32 + expand) * scale_y)
+        .ceil()
+        .clamp(0.0, orig_h as f32) as u32;
+
+    if x1.saturating_sub(x0) >= MIN_BOX_DIM_PX && y1.saturating_sub(y0) >= MIN_BOX_DIM_PX {
+        Some(TextBox { x0, y0, x1, y1 })
+    } else {
+        None
+    }
 }
 
 /// Sorts detected text boxes in natural reading order (top-to-bottom by line, left-to-right within

@@ -155,7 +155,7 @@ where
 
     loop {
         if is_cancelled() {
-            return Err(SdkError::io("extraction cancelled"));
+            return Err(SdkError::cancelled("extraction cancelled"));
         }
         let n = source.read(&mut buf)?;
         if n == 0 {
@@ -284,7 +284,7 @@ impl ExtractorPlugin for OcrExtractor {
         sink: &mut ExtractorSink<'_>,
     ) -> SdkResult<ExtractOutcome> {
         if sink.is_cancelled() {
-            return Err(SdkError::io("extraction cancelled"));
+            return Err(SdkError::cancelled("extraction cancelled"));
         }
 
         let image_limit = effective_byte_limit(self.config.max_image_bytes, ctx);
@@ -421,10 +421,10 @@ mod tests {
     use ads_plugin::native_abi::{ADS_ABI_V1, ADS_HOST_API_V1_2_STRUCT_SIZE, AdsHostApiV1};
     use ads_plugin_sdk::traits::{ExtractorSinkOps, ExtractorSourceOps};
     use ads_plugin_sdk::{
-        ADS_ERR_RESOURCE_LIMIT, AntiBombLimits, ChildStream, ExtractContext, ExtractOutcome,
-        ExtractorPlugin, ExtractorSink, ExtractorSource, HostContext, LocatorSegment, NativePlugin,
-        OffsetMap, ProbeInfo, ProbeMatch, ReadPlan, RecordField, RecordFieldV2, SdkError,
-        SdkResult,
+        ADS_ERR_CANCELLED, ADS_ERR_RESOURCE_LIMIT, AntiBombLimits, ChildStream, ExtractContext,
+        ExtractOutcome, ExtractorPlugin, ExtractorSink, ExtractorSource, HostContext,
+        LocatorSegment, NativePlugin, OffsetMap, ProbeInfo, ProbeMatch, ReadPlan, RecordField,
+        RecordFieldV2, SdkError, SdkResult,
     };
     use image::{ImageFormat, Rgb, RgbImage};
     use pdfium_render::prelude::Pdfium;
@@ -436,17 +436,19 @@ mod tests {
         REC_MODEL_FILENAME,
     };
     use crate::ocr::{
-        TextBox, ctc_greedy_decode, dbnet_postprocess, parse_rec_dict, sort_boxes_reading_order,
+        MAX_DET_CANDIDATES, REC_IMAGE_HEIGHT, REC_MIN_WIDTH, TextBox, ctc_greedy_decode,
+        dbnet_postprocess, parse_rec_dict, preprocess_rec, sort_boxes_reading_order,
     };
     use crate::pdf::{
-        compute_bounded_render_dims, rgba_bitmap_to_rgb8_on_white,
-        sanitize_and_dedup_attachment_names,
+        check_expansion_ratio, compute_bounded_render_dims, plan_pdf_extraction,
+        rgba_bitmap_to_rgb8_on_white, sanitize_and_dedup_attachment_names,
     };
     use crate::probe::{
         OcrFormat, PLUGIN_PRIORITY, detect_format_magic, is_safe_pdf_magic, probe_magic,
     };
     use crate::raster::{
-        decode_single_raster_checked, decode_tiff_page_checked, tiff_samples_to_rgb8,
+        decode_single_raster_checked, decode_tiff_page_checked, read_source_bounded,
+        resolve_raster_locator, tiff_samples_to_rgb8,
     };
 
     fn make_host_with_module_dir(dir: &str) -> AdsHostApiV1 {
@@ -1345,5 +1347,201 @@ mod tests {
 
         // Unsupported sub-byte bit depth (Gray(4)) -> Err
         assert!(tiff_samples_to_rgb8(&[0], ColorType::Gray(4), 1, 1).is_err());
+    }
+
+    #[test]
+    fn pdf_extraction_plan_emits_embedded_files_in_full_even_when_truncated_by_max_pages() {
+        let full_small = plan_pdf_extraction(10, 500, ReadPlan::Full);
+        assert_eq!(full_small.selected_indices.len(), 10);
+        assert!(!full_small.estimated);
+        assert!(full_small.emit_embedded_files);
+
+        let full_over_max = plan_pdf_extraction(600, 500, ReadPlan::Full);
+        assert_eq!(full_over_max.selected_indices.len(), 500);
+        assert!(full_over_max.estimated);
+        assert!(full_over_max.emit_embedded_files);
+
+        let fast_plan = ReadPlan::FastScan {
+            seed: 1,
+            num_windows: 5,
+            window_size: 4096,
+        };
+        let fast_many = plan_pdf_extraction(100, 500, fast_plan);
+        assert!(fast_many.estimated);
+        assert!(!fast_many.emit_embedded_files);
+
+        let fast_few = plan_pdf_extraction(2, 500, fast_plan);
+        assert!(!fast_few.estimated);
+        assert!(!fast_few.emit_embedded_files);
+    }
+
+    #[test]
+    fn safe_pdf_magic_matches_host_hints_delimiters_markup_and_bzip2_rules() {
+        // 1. Whitespace-only preamble before %PDF-X.Y must bypass conflicting extension hints.
+        assert!(is_safe_pdf_magic(b"  \t\r\n%PDF-1.4\n", Some("bak"), None));
+        assert_eq!(
+            detect_format_magic(b"  %PDF-1.4\n", Some("bak"), Some("text/plain")),
+            Some(OcrFormat::Pdf)
+        );
+
+        // 2. %PDF-X.Y must be followed by EOF, PDF whitespace, or '%'.
+        assert!(!is_safe_pdf_magic(b"%PDF-1.4foo", None, None));
+        assert!(is_safe_pdf_magic(b"%PDF-1.4", None, None));
+        assert!(is_safe_pdf_magic(b"%PDF-1.4\n", None, None));
+        assert!(is_safe_pdf_magic(b"%PDF-1.4%", None, None));
+        assert!(is_safe_pdf_magic(b"%PDF-1.4\x00", None, None));
+
+        // 3. At offset > 0 with non-whitespace preamble, any extension other than "pdf" is rejected.
+        let binary_prefixed_pdf = b"\x01\x02%PDF-1.4\n";
+        assert!(!is_safe_pdf_magic(binary_prefixed_pdf, Some("bin"), None));
+        assert!(!is_safe_pdf_magic(binary_prefixed_pdf, Some("dat"), None));
+        assert!(!is_safe_pdf_magic(binary_prefixed_pdf, Some("tmp"), None));
+        assert!(is_safe_pdf_magic(binary_prefixed_pdf, Some("pdf"), None));
+        assert!(is_safe_pdf_magic(binary_prefixed_pdf, None, None));
+
+        // 4. Markup/JSON prefixes (<, {, [) after optional BOM + whitespace are rejected even with control bytes.
+        assert!(!is_safe_pdf_magic(b"<html\x01>%PDF-1.4\n", None, None));
+        assert!(!is_safe_pdf_magic(
+            b"\xEF\xBB\xBF  \n{\x01}%PDF-1.4\n",
+            None,
+            None
+        ));
+        assert!(!is_safe_pdf_magic(b" \t[\x01]%PDF-1.4\n", None, None));
+
+        // 5. BZIP2 magic at offset 0 requires level byte '1'..='9'.
+        assert!(!is_safe_pdf_magic(b"BZh9\x01%PDF-1.4\n", None, None));
+        assert!(!is_safe_pdf_magic(b"BZh1\x01%PDF-1.4\n", None, None));
+        assert!(is_safe_pdf_magic(b"BZh0\x01%PDF-1.4\n", None, None));
+    }
+
+    #[test]
+    fn preprocess_rec_pads_narrow_vertical_crop_to_min_width_with_zeros() {
+        let narrow = RgbImage::from_pixel(3, 150, Rgb([255, 255, 255]));
+        let tensor = preprocess_rec(&narrow);
+        let shape = tensor.shape();
+        assert_eq!(shape[0], 1);
+        assert_eq!(shape[1], 3);
+        assert_eq!(shape[2], REC_IMAGE_HEIGHT as usize);
+        assert!(shape[3] >= REC_MIN_WIDTH as usize);
+        assert_eq!(shape[3], REC_MIN_WIDTH as usize);
+
+        // Filled column x=0 has normalized white = (1.0 - 0.5) / 0.5 = 1.0.
+        assert!((tensor[[0, 0, 0, 0]] - 1.0).abs() < 1e-5);
+        // Right-padded columns x=1..REC_MIN_WIDTH must be exact zeros.
+        for c in 0..3 {
+            for y in 0..(REC_IMAGE_HEIGHT as usize) {
+                for x in 1..(REC_MIN_WIDTH as usize) {
+                    assert!(
+                        tensor[[0, c, y, x]] == 0.0,
+                        "expected zero right padding at c={c} y={y} x={x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dbnet_postprocess_caps_candidates_at_max_and_preserves_box_next_to_infinity() {
+        // 1. 1200 valid components (> MAX_DET_CANDIDATES) -> capped at MAX_DET_CANDIDATES.
+        let cols = 40usize;
+        let rows = 30usize;
+        let map_w = cols * 3;
+        let map_h = rows * 3;
+        let mut prob = vec![0.0f32; map_w * map_h];
+        for r in 0..rows {
+            for c in 0..cols {
+                let comp_idx = r * cols + c;
+                let score = if comp_idx < MAX_DET_CANDIDATES {
+                    0.95
+                } else {
+                    0.60
+                };
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        prob[(r * 3 + dy) * map_w + (c * 3 + dx)] = score;
+                    }
+                }
+            }
+        }
+        let boxes = dbnet_postprocess(&prob, map_w, map_h, 1200, 900);
+        assert_eq!(boxes.len(), MAX_DET_CANDIDATES);
+
+        // 2. Valid text box with an adjacent f32::INFINITY pixel must not be dropped.
+        let inf_w = 32usize;
+        let inf_h = 32usize;
+        let mut inf_map = vec![0.0f32; inf_w * inf_h];
+        for y in 8..16 {
+            for x in 8..18 {
+                inf_map[y * inf_w + x] = 0.9;
+            }
+        }
+        inf_map[12 * inf_w + 18] = f32::INFINITY;
+        let inf_boxes = dbnet_postprocess(&inf_map, inf_w, inf_h, 320, 320);
+        assert_eq!(
+            inf_boxes.len(),
+            1,
+            "valid box adjacent to +Inf must be preserved: {inf_boxes:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_attachment_name_strips_repeated_windows_drive_prefixes() {
+        let raw = vec![
+            String::from("C:D:secret.txt"),
+            String::from("C: D: E: .."),
+            String::from("C:D:"),
+        ];
+        let cleaned = sanitize_and_dedup_attachment_names(&raw);
+        assert_eq!(cleaned, vec!["secret.txt", "attachment_1", "attachment_2"]);
+    }
+
+    #[test]
+    fn resolve_raster_locator_enforces_max_pages_and_single_pass_bounds_for_tiff() {
+        let tiff_bytes = build_multipage_small_tiff(4, 32, 32);
+        let cfg = OcrConfig {
+            max_pages: 2,
+            ..OcrConfig::default()
+        };
+
+        // page > cfg.max_pages -> Ok(None) immediately without invoking OCR.
+        let over_max = resolve_raster_locator(&tiff_bytes, OcrFormat::Tiff, 3, &cfg, || {
+            panic!("OCR must not be initialized for page > max_pages")
+        })
+        .expect("page > max_pages should return Ok(None)");
+        assert!(over_max.is_none());
+
+        // page beyond actual page count (5 > 4) with max_pages = 10 -> Ok(None).
+        let cfg_high = OcrConfig {
+            max_pages: 10,
+            ..OcrConfig::default()
+        };
+        let past_eof = resolve_raster_locator(&tiff_bytes, OcrFormat::Tiff, 5, &cfg_high, || {
+            panic!("OCR must not be initialized for page past TIFF EOF")
+        })
+        .expect("page past TIFF EOF should return Ok(None)");
+        assert!(past_eof.is_none());
+    }
+
+    #[test]
+    fn check_expansion_ratio_rejects_excessive_projected_ratio() {
+        // 1000x expansion above min_ratio_check_bytes -> ADS_ERR_RESOURCE_LIMIT
+        let err = check_expansion_ratio(10_000_000, 10_000, 100, 1_000_000)
+            .expect_err("1000x expansion must be rejected");
+        assert_eq!(err.status(), ADS_ERR_RESOURCE_LIMIT);
+
+        // Below min_ratio_check_bytes -> allowed
+        assert!(check_expansion_ratio(500_000, 100, 100, 1_000_000).is_ok());
+
+        // max_expansion_ratio == 0 disables check -> allowed
+        assert!(check_expansion_ratio(10_000_000, 1, 0, 1).is_ok());
+    }
+
+    #[test]
+    fn cancellation_returns_sdk_cancelled_error() {
+        let mut src_ops = MemSource::new(b"%PDF-1.4\n".to_vec());
+        let mut src = ExtractorSource::new(&mut src_ops);
+        let err = read_source_bounded(&mut src, 1024, || true)
+            .expect_err("cancelled read must return error");
+        assert_eq!(err.status(), ADS_ERR_CANCELLED, "err: {err}");
     }
 }
