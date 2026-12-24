@@ -6,11 +6,12 @@ use std::process::ExitCode;
 use ads_plugin::manifest::PluginAbi;
 use clap::{Args, Parser, Subcommand};
 use xtask::{
-    BundleBuildOptions, FetchNerModelOptions, ModulePackageInput, TufBuildOptions, TufInitOptions,
-    build_and_sign_bundle, discover_workspace_plugins, fetch_libarchive, fetch_ner_model,
-    fetch_onnxruntime, fetch_vectorscan, generate_keypair, parse_companion_arg,
-    parse_signing_key_hex, read_plugin_manifest, read_signing_key_file, resolve_plugin_dir,
-    self_verify_bundle, tuf_build, tuf_init, write_keypair_to_dir,
+    BundleBuildOptions, FetchNerModelOptions, FetchOcrModelsOptions, ModulePackageInput,
+    TufBuildOptions, TufInitOptions, build_and_sign_bundle, discover_workspace_plugins,
+    fetch_libarchive, fetch_ner_model, fetch_ocr_models, fetch_onnxruntime, fetch_pdfium,
+    fetch_vectorscan, generate_keypair, parse_companion_arg, parse_signing_key_hex,
+    read_plugin_manifest, read_signing_key_file, resolve_plugin_dir, self_verify_bundle, tuf_build,
+    tuf_init, write_keypair_to_dir,
 };
 
 #[derive(Debug, Parser)]
@@ -51,6 +52,27 @@ enum Commands {
         #[arg(long)]
         target: Option<String>,
         /// Optional destination directory (defaults to `$XDG_CACHE_HOME/angryscan-onnxruntime/1.20.1/<target>`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Download (or reuse cached), SHA-256 verify, and extract pinned non-V8/non-XFA `PDFium` (`chromium/8206`) shared library.
+    FetchPdfium {
+        /// Optional Rust target triple (defaults to current host triple).
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional destination directory (defaults to `$XDG_CACHE_HOME/angryscan-pdfium/chromium-8206/<target>`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Validate OCR `MODEL_PROVENANCE.toml` (commercial license allowlist, size, SHA-256) and fetch/verify `PaddleOCR` ONNX model artifacts.
+    FetchOcrModels {
+        /// Path to `MODEL_PROVENANCE.toml` (defaults to `plugins/extractors/ads-extractor-ocr/MODEL_PROVENANCE.toml`).
+        #[arg(long)]
+        provenance: Option<PathBuf>,
+        /// Optional local directory containing prebuilt OCR model artifacts.
+        #[arg(long)]
+        local_dir: Option<PathBuf>,
+        /// Optional destination directory to copy/download verified artifacts into.
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
@@ -232,6 +254,14 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("onnxruntime_lib={}", lib_path.display());
             Ok(())
         }
+        Commands::FetchPdfium { target, out_dir } => {
+            run_fetch_pdfium(target.as_deref(), out_dir.as_deref())
+        }
+        Commands::FetchOcrModels {
+            provenance,
+            local_dir,
+            out_dir,
+        } => run_fetch_ocr_models(&workspace_root, provenance, local_dir, out_dir),
         Commands::FetchNerModel {
             provenance,
             local_dir,
@@ -273,31 +303,69 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("expires_unix_secs={}", report.expires_unix_secs);
             Ok(())
         }
-        Commands::TufBuild(args) => {
-            let report = tuf_build(&TufBuildOptions {
-                keys_dir: args.keys_dir,
-                bundles_dir: args.bundles_dir,
-                out_dir: args.out_dir,
-                root_path: args.root,
-                bundle_pubkeys: args.bundle_pubkeys,
-                version: args.version,
-                targets_expires_days: args.targets_expires_days,
-                snapshot_expires_days: args.snapshot_expires_days,
-                timestamp_expires_days: args.timestamp_expires_days,
-                now_unix_secs: args.now_unix,
-                verify: args.verify,
-            })?;
-            println!(
-                "tuf_repo={} version={} consistent_snapshot={} targets={} verified={}",
-                report.out_dir.display(),
-                report.version,
-                report.consistent_snapshot,
-                report.targets.len(),
-                report.verified
-            );
-            Ok(())
-        }
+        Commands::TufBuild(args) => run_tuf_build(args),
     }
+}
+
+fn run_fetch_pdfium(target: Option<&str>, out_dir: Option<&std::path::Path>) -> Result<(), String> {
+    let lib_path = fetch_pdfium(target, out_dir)?;
+    let lib_dir = lib_path.parent().ok_or_else(|| {
+        format!(
+            "could not determine parent directory for '{}'",
+            lib_path.display()
+        )
+    })?;
+    println!("pdfium_lib={}", lib_path.display());
+    println!("pdfium_lib_dir={}", lib_dir.display());
+    Ok(())
+}
+
+fn run_fetch_ocr_models(
+    workspace_root: &std::path::Path,
+    provenance: Option<PathBuf>,
+    local_dir: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    let provenance_path = provenance.unwrap_or_else(|| {
+        workspace_root.join("plugins/extractors/ads-extractor-ocr/MODEL_PROVENANCE.toml")
+    });
+    let report = fetch_ocr_models(&FetchOcrModelsOptions {
+        provenance_path,
+        local_dir,
+        out_dir,
+    })?;
+    println!(
+        "model_id={} model_dir={} verified_artifacts={}",
+        report.model_id,
+        report.model_dir.display(),
+        report.verified_artifacts
+    );
+    Ok(())
+}
+
+fn run_tuf_build(args: TufBuildArgs) -> Result<(), String> {
+    let report = tuf_build(&TufBuildOptions {
+        keys_dir: args.keys_dir,
+        bundles_dir: args.bundles_dir,
+        out_dir: args.out_dir,
+        root_path: args.root,
+        bundle_pubkeys: args.bundle_pubkeys,
+        version: args.version,
+        targets_expires_days: args.targets_expires_days,
+        snapshot_expires_days: args.snapshot_expires_days,
+        timestamp_expires_days: args.timestamp_expires_days,
+        now_unix_secs: args.now_unix,
+        verify: args.verify,
+    })?;
+    println!(
+        "tuf_repo={} version={} consistent_snapshot={} targets={} verified={}",
+        report.out_dir.display(),
+        report.version,
+        report.consistent_snapshot,
+        report.targets.len(),
+        report.verified
+    );
+    Ok(())
 }
 
 fn resolve_bundle_plugin_dirs(
@@ -548,5 +616,49 @@ mod tests {
         assert_eq!(build_args.timestamp_expires_days, 7);
         assert!(build_args.verify);
         assert_eq!(build_args.bundle_pubkeys, vec!["/tmp/verifying.pub.hex"]);
+    }
+
+    #[test]
+    fn parses_fetch_pdfium_and_fetch_ocr_models_cli_args() {
+        let cli_pdfium = Cli::try_parse_from([
+            "xtask",
+            "fetch-pdfium",
+            "--target",
+            "aarch64-apple-darwin",
+            "--out-dir",
+            "/tmp/pdfium",
+        ])
+        .expect("parse fetch-pdfium");
+        let Commands::FetchPdfium { target, out_dir } = cli_pdfium.command else {
+            panic!("expected FetchPdfium");
+        };
+        assert_eq!(target.as_deref(), Some("aarch64-apple-darwin"));
+        assert_eq!(out_dir, Some(PathBuf::from("/tmp/pdfium")));
+
+        let cli_ocr = Cli::try_parse_from([
+            "xtask",
+            "fetch-ocr-models",
+            "--provenance",
+            "/tmp/MODEL_PROVENANCE.toml",
+            "--local-dir",
+            "/tmp/local-ocr",
+            "--out-dir",
+            "/tmp/out-ocr",
+        ])
+        .expect("parse fetch-ocr-models");
+        let Commands::FetchOcrModels {
+            provenance,
+            local_dir,
+            out_dir,
+        } = cli_ocr.command
+        else {
+            panic!("expected FetchOcrModels");
+        };
+        assert_eq!(
+            provenance,
+            Some(PathBuf::from("/tmp/MODEL_PROVENANCE.toml"))
+        );
+        assert_eq!(local_dir, Some(PathBuf::from("/tmp/local-ocr")));
+        assert_eq!(out_dir, Some(PathBuf::from("/tmp/out-ocr")));
     }
 }

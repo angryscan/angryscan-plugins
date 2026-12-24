@@ -2,7 +2,9 @@
 //! plugin archives compatible with `ads_plugin::registry`.
 
 pub mod ner_model;
+pub mod ocr_models;
 pub mod onnxruntime;
+pub mod pdfium;
 pub mod tuf;
 
 pub use ner_model::{
@@ -11,10 +13,19 @@ pub use ner_model::{
     fetch_ner_model, parse_and_validate_provenance, read_and_validate_provenance,
     verify_train_ids_against_holdout_jsonl,
 };
+pub use ocr_models::{
+    FetchOcrModelsOptions, FetchOcrModelsReport, OcrModelProvenance, OcrProvenanceArtifact,
+    default_ocr_models_cache_dir, fetch_ocr_models, parse_and_validate_ocr_provenance,
+    read_and_validate_ocr_provenance, resolve_ocr_artifact_url,
+};
 pub use onnxruntime::{
     ONNXRUNTIME_TARGETS, ONNXRUNTIME_VERSION, OnnxRuntimeTargetSpec,
     default_onnxruntime_cache_root, default_onnxruntime_target_dir,
     extract_onnxruntime_lib_from_archive, fetch_onnxruntime, onnxruntime_target_spec,
+};
+pub use pdfium::{
+    PDFIUM_TAG, PDFIUM_TARGETS, PdfiumTargetSpec, default_pdfium_cache_root,
+    default_pdfium_target_dir, extract_pdfium_lib_from_archive, fetch_pdfium, pdfium_target_spec,
 };
 pub use tuf::{
     TufBuildOptions, TufBuildReport, TufInitOptions, TufInitReport, parse_or_read_verifying_key,
@@ -2047,6 +2058,111 @@ requires_random_access = false
             "model.int8.onnx",
             "tokenizer.json",
             "config.json",
+            "bundle-index.json",
+            "bundle-index.sig",
+        ] {
+            assert!(
+                installed_dir.join(rel).is_file(),
+                "missing installed file '{rel}'"
+            );
+        }
+    }
+
+    #[test]
+    fn discover_workspace_plugins_finds_ocr_extractor_and_packages_companions() {
+        let ws = workspace_root();
+        let discovered = discover_workspace_plugins(&ws).expect("discover plugins");
+        let expected_dir = ws.join("plugins/extractors/ads-extractor-ocr");
+        assert!(
+            discovered.contains(&expected_dir),
+            "expected discover_workspace_plugins to find '{}', got: {discovered:?}",
+            expected_dir.display()
+        );
+        assert_eq!(
+            resolve_plugin_dir(&ws, "ads-extractor-ocr").expect("resolve ocr extractor by id"),
+            expected_dir
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let fake_so = tmp.path().join("libads_extractor_ocr.so");
+        let fake_ort = tmp.path().join("libonnxruntime.so");
+        let fake_pdfium = tmp.path().join("libpdfium.so");
+        let fake_det = tmp.path().join("det.onnx");
+        let fake_rec = tmp.path().join("rec.onnx");
+        let fake_dict = tmp.path().join("rec_dict.txt");
+        let fake_cls = tmp.path().join("cls.onnx");
+        fs::write(&fake_so, b"ELF-OCR-EXTRACTOR").expect("write fake ocr extractor");
+        fs::write(&fake_ort, b"ELF-ORT").expect("write fake ort");
+        fs::write(&fake_pdfium, b"ELF-PDFIUM").expect("write fake pdfium");
+        fs::write(&fake_det, b"ONNX-DET").expect("write fake det");
+        fs::write(&fake_rec, b"ONNX-REC").expect("write fake rec");
+        fs::write(&fake_dict, b"a\nb\n").expect("write fake dict");
+        fs::write(&fake_cls, b"ONNX-CLS").expect("write fake cls");
+
+        let keypair = generate_keypair().expect("keygen");
+        let bundle_path = tmp.path().join("ads-extractor-ocr.adsbundle");
+        let report = build_and_sign_bundle(&BundleBuildOptions {
+            workspace_root: ws,
+            output_path: bundle_path.clone(),
+            release: false,
+            modules: vec![ModulePackageInput {
+                plugin_dir: expected_dir,
+                artifact_path: Some(fake_so),
+                target_triple: Some(String::from("x86_64-unknown-linux-gnu")),
+                registry_target_triple: None,
+                extra_companions: vec![
+                    CompanionSpec {
+                        source_path: fake_ort,
+                        install_relpath: String::from("libonnxruntime.so"),
+                    },
+                    CompanionSpec {
+                        source_path: fake_pdfium,
+                        install_relpath: String::from("libpdfium.so"),
+                    },
+                    CompanionSpec {
+                        source_path: fake_det,
+                        install_relpath: String::from("det.onnx"),
+                    },
+                    CompanionSpec {
+                        source_path: fake_rec,
+                        install_relpath: String::from("rec.onnx"),
+                    },
+                    CompanionSpec {
+                        source_path: fake_dict,
+                        install_relpath: String::from("rec_dict.txt"),
+                    },
+                    CompanionSpec {
+                        source_path: fake_cls,
+                        install_relpath: String::from("cls.onnx"),
+                    },
+                ],
+            }],
+            signing_key_bytes: keypair.signing_key_bytes,
+            generated_at: Some(String::from("2026-01-01T00:00:00Z")),
+            validate_wasm: false,
+        })
+        .expect("build and sign ocr extractor bundle");
+
+        assert_eq!(report.module_count, 1);
+        assert_eq!(report.artifact_count, 11); // .so + manifest + schema + 2 locales + 6 companions
+
+        let staging = tmp.path().join("verify");
+        self_verify_bundle(&bundle_path, &report.verifying_key_bytes, &staging)
+            .expect("verify ocr extractor bundle");
+
+        let installed_dir = staging.join("modules/ads-extractor-ocr");
+        for rel in [
+            "libads_extractor_ocr.so",
+            "manifest.toml",
+            "config.schema.json",
+            "locales/en.ftl",
+            "locales/ru.ftl",
+            "libonnxruntime.so",
+            "libpdfium.so",
+            "det.onnx",
+            "rec.onnx",
+            "rec_dict.txt",
+            "cls.onnx",
             "bundle-index.json",
             "bundle-index.sig",
         ] {

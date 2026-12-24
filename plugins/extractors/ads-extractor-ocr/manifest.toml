@@ -1,0 +1,27 @@
+id = "ads-extractor-ocr"
+version = "0.1.0"
+kind = "extractor"
+abi = "native-c-abi"
+isolation = "out-of-process"
+license = "Apache-2.0"
+requires_core = ">=0.1.0, <1.0.0"
+capabilities = ["extract.stream", "extract.fast_scan", "reveal.resolve"]
+description = "Out-of-process PaddleOCR ONNX + PDFium hybrid OCR extractor for raster images, multi-page TIFFs, and scanned PDFs."
+
+[extractor]
+format_name = "ocr"
+supported_formats = ["png", "tiff", "jpeg", "bmp", "webp", "pdf"]
+extensions = ["png", "tif", "tiff", "jpg", "jpeg", "bmp", "webp"]
+mime_types = ["image/png", "image/tiff", "image/jpeg", "image/bmp", "image/webp", "application/pdf"]
+priority = 200
+supports_ocr = true
+lazy_init = true
+is_container = true
+supports_fast_scan = true
+supports_structured_records = false
+supports_random_access_striping = false
+requires_random_access = true
+supports_reveal_resolve = true
+max_oop_workers = 1
+init_deadline_ms = 30000
+frame_deadline_ms = 30000

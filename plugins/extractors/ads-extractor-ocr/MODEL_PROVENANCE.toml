@@ -1,0 +1,39 @@
+schema_version = 1
+model_id = "ppocrv5-eslav-mobile-v1"
+model_license = "Apache-2.0"
+max_disk_bytes = 104857600
+allowed_licenses = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC-BY-4.0",
+    "CC-BY-2.5",
+    "CC0-1.0",
+    "AFL-3.0",
+]
+download_url = "https://github.com/angryscan/angryscan-plugins/releases/download/model-ppocrv5-eslav-mobile-v1"
+
+[[artifacts]]
+filename = "det.onnx"
+size_bytes = 4826518
+sha256 = "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d"
+url = "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/e6f4fa85f00e168c862bc462aebca69eef9b3d3d/inference.onnx"
+
+[[artifacts]]
+filename = "rec.onnx"
+size_bytes = 7887627
+sha256 = "b3018ef2b09a0250b6e0c8e871c927098363e5fd4df890cc68e8358eb0aaf1bd"
+url = "https://huggingface.co/PaddlePaddle/eslav_PP-OCRv5_mobile_rec_onnx/resolve/9a32171fc5718746875e1a261818884517975013/inference.onnx"
+
+[[artifacts]]
+filename = "rec_dict.txt"
+size_bytes = 1663
+sha256 = "3e95f1581557162870cacdba5af91a4c6be2890710d395b0c3c7578e7ee5e6eb"
+url = "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/eslav/dict.txt"
+
+[[artifacts]]
+filename = "cls.onnx"
+size_bytes = 1019454
+sha256 = "94a6a0a0425f2b5f08b5df72086f2d72abe40f1d22f6d12d2cd83674f11f2ff3"
+url = "https://huggingface.co/PaddlePaddle/PP-LCNet_x0_25_textline_ori_onnx/resolve/aea1f18d97338aaf84b463f90192f2820524a00a/inference.onnx"

@@ -264,6 +264,7 @@ impl ExtractorPlugin for ParquetExtractor {
             read_plan: ReadPlan::Full,
             limits: AntiBombLimits::default(),
             max_cpu_threads: 1,
+            ocr_available: false,
         };
         let _ = self.extract_stream_v2(host, source, &ctx, sink)?;
         Ok(())
@@ -861,6 +862,7 @@ mod tests {
                 read_plan: ReadPlan::Full,
                 limits: AntiBombLimits::default(),
                 max_cpu_threads: 1,
+                ocr_available: false,
             };
 
             let outcome = plugin
@@ -952,6 +954,7 @@ mod tests {
             },
             limits: AntiBombLimits::default(),
             max_cpu_threads: 1,
+            ocr_available: false,
         };
 
         let outcome = plugin
