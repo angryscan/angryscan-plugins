@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "dpi": {
+      "type": "integer",
+      "minimum": 72,
+      "maximum": 400,
+      "default": 200,
+      "title": "PDF render DPI",
+      "description": "Resolution in dots per inch used to rasterize scanned PDF pages before OCR.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "dpi"
+    },
+    "min_image_dim": {
+      "type": "integer",
+      "minimum": 16,
+      "maximum": 4096,
+      "default": 64,
+      "title": "Minimum image dimension (px)",
+      "description": "Images or TIFF pages with width or height below this threshold are skipped without invoking OCR.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "min-image-dim"
+    },
+    "max_image_pixels": {
+      "type": "integer",
+      "minimum": 65536,
+      "maximum": 200000000,
+      "default": 25000000,
+      "title": "Maximum image pixels",
+      "description": "Upper bound on decoded raster pixels (width * height) and rendered PDF page pixels.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-image-pixels"
+    },
+    "max_image_bytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 268435456,
+      "default": 67108864,
+      "title": "Maximum raster image size (bytes)",
+      "description": "Upper bound on input bytes read for raster image formats (PNG, TIFF, JPEG, BMP, WebP).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-image-bytes"
+    },
+    "max_pdf_bytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 536870912,
+      "default": 134217728,
+      "title": "Maximum PDF size (bytes)",
+      "description": "Upper bound on PDF document bytes loaded into PDFium.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-pdf-bytes"
+    },
+    "max_pages": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "default": 500,
+      "title": "Maximum pages to process",
+      "description": "Upper bound on the number of PDF or multi-page TIFF pages processed per document.",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "max-pages"
+    },
+    "intra_op_threads": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16,
+      "default": 2,
+      "title": "ONNX intra-op threads",
+      "description": "Maximum CPU threads used within each ONNX Runtime operator (capped by host max_cpu_threads).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "intra-op-threads"
+    },
+    "enable_cls": {
+      "type": "boolean",
+      "default": false,
+      "title": "Enable text-line orientation classifier",
+      "description": "When enabled, runs the 0/180-degree text-line orientation classifier (cls.onnx) before recognition.",
+      "x-ads-widget": "toggle",
+      "x-ads-i18n-key": "enable-cls"
+    },
+    "det_max_side_len": {
+      "type": "integer",
+      "minimum": 320,
+      "maximum": 2048,
+      "default": 960,
+      "title": "Detector maximum side length (px)",
+      "description": "Maximum side length for the DBNet text detector input image (rounded to a multiple of 32).",
+      "x-ads-widget": "integer",
+      "x-ads-i18n-key": "det-max-side-len"
+    },
+    "rec_score_thresh": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.5,
+      "title": "Recognition score threshold",
+      "description": "Minimum average CTC confidence score required to emit a recognized text line.",
+      "x-ads-widget": "number",
+      "x-ads-i18n-key": "rec-score-thresh"
+    }
+  }
+}
