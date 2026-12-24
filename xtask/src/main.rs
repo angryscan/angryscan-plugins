@@ -6,11 +6,11 @@ use std::process::ExitCode;
 use ads_plugin::manifest::PluginAbi;
 use clap::{Args, Parser, Subcommand};
 use xtask::{
-    BundleBuildOptions, FetchNerModelOptions, ModulePackageInput, build_and_sign_bundle,
-    discover_workspace_plugins, fetch_libarchive, fetch_ner_model, fetch_onnxruntime,
-    fetch_vectorscan, generate_keypair, parse_companion_arg, parse_signing_key_hex,
-    read_plugin_manifest, read_signing_key_file, resolve_plugin_dir, self_verify_bundle,
-    write_keypair_to_dir,
+    BundleBuildOptions, FetchNerModelOptions, ModulePackageInput, TufBuildOptions, TufInitOptions,
+    build_and_sign_bundle, discover_workspace_plugins, fetch_libarchive, fetch_ner_model,
+    fetch_onnxruntime, fetch_vectorscan, generate_keypair, parse_companion_arg,
+    parse_signing_key_hex, read_plugin_manifest, read_signing_key_file, resolve_plugin_dir,
+    self_verify_bundle, tuf_build, tuf_init, write_keypair_to_dir,
 };
 
 #[derive(Debug, Parser)]
@@ -69,6 +69,70 @@ enum Commands {
         #[arg(long)]
         benchmarks_dir: Option<PathBuf>,
     },
+    /// Initialize TUF role keypairs (`root`, `timestamp`, `snapshot`, `targets`) and write `metadata/1.root.json`.
+    TufInit(TufInitArgs),
+    /// Verify `.adsbundle` archives, sign TUF metadata (`targets`, `snapshot`, `timestamp`), and emit a static TUF repository.
+    TufBuild(TufBuildArgs),
+}
+
+#[derive(Debug, Args)]
+struct TufInitArgs {
+    /// Directory where Ed25519 role keypairs (`<role>.key.hex` / `<role>.pub.hex`) are stored.
+    #[arg(long)]
+    keys_dir: PathBuf,
+    /// Output TUF repository directory (`<out_dir>/metadata/1.root.json`).
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// Expiration duration in days for `1.root.json`.
+    #[arg(long, default_value_t = 365)]
+    expires_days: u64,
+    /// Disable `consistent_snapshot` in `1.root.json` (enabled by default).
+    #[arg(long)]
+    no_consistent_snapshot: bool,
+    /// Overwrite existing role keys in `--keys-dir` and root metadata in `--out-dir/metadata`
+    /// (removing stale `<N>.root.json` files).
+    #[arg(long)]
+    force: bool,
+    /// Optional explicit Unix timestamp in seconds (for deterministic builds/tests).
+    #[arg(long)]
+    now_unix: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct TufBuildArgs {
+    /// Directory containing role signing keys (`timestamp.key.hex`, `snapshot.key.hex`, `targets.key.hex`).
+    #[arg(long)]
+    keys_dir: PathBuf,
+    /// Directory containing signed `*.adsbundle` files.
+    #[arg(long)]
+    bundles_dir: PathBuf,
+    /// Output TUF repository directory.
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// Optional explicit path to a root metadata JSON file (defaults to `<out_dir>/metadata/<N>.root.json`).
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// Trusted Ed25519 verifying key for `.adsbundle` `index.sig` (file path or 64-char hex; repeatable).
+    #[arg(long = "bundle-pubkey", required = true)]
+    bundle_pubkeys: Vec<String>,
+    /// Metadata version for `targets`, `snapshot`, and `timestamp`.
+    #[arg(long, default_value_t = 1)]
+    version: u64,
+    /// Expiration duration in days for `targets.json`.
+    #[arg(long, default_value_t = 90)]
+    targets_expires_days: u64,
+    /// Expiration duration in days for `snapshot.json`.
+    #[arg(long, default_value_t = 30)]
+    snapshot_expires_days: u64,
+    /// Expiration duration in days for `timestamp.json`.
+    #[arg(long, default_value_t = 7)]
+    timestamp_expires_days: u64,
+    /// Optional explicit Unix timestamp in seconds (for deterministic builds/tests).
+    #[arg(long)]
+    now_unix: Option<u64>,
+    /// Verify the generated repository end-to-end via `FileTufTransport` + `TufClient` in a staged directory before publishing to `--out-dir`.
+    #[arg(long)]
+    verify: bool,
 }
 
 #[derive(Debug, Args)]
@@ -190,6 +254,46 @@ fn run(cli: Cli) -> Result<(), String> {
                 report.model_dir.display(),
                 report.verified_artifacts,
                 report.holdout_docs_checked
+            );
+            Ok(())
+        }
+        Commands::TufInit(args) => {
+            let report = tuf_init(&TufInitOptions {
+                keys_dir: args.keys_dir,
+                out_dir: args.out_dir,
+                expires_days: args.expires_days,
+                consistent_snapshot: !args.no_consistent_snapshot,
+                force: args.force,
+                now_unix_secs: args.now_unix,
+            })?;
+            println!("root_metadata={}", report.root_metadata_path.display());
+            println!("keys_dir={}", report.keys_dir.display());
+            println!("root_verifying_key_hex={}", report.root_verifying_key_hex);
+            println!("consistent_snapshot={}", report.consistent_snapshot);
+            println!("expires_unix_secs={}", report.expires_unix_secs);
+            Ok(())
+        }
+        Commands::TufBuild(args) => {
+            let report = tuf_build(&TufBuildOptions {
+                keys_dir: args.keys_dir,
+                bundles_dir: args.bundles_dir,
+                out_dir: args.out_dir,
+                root_path: args.root,
+                bundle_pubkeys: args.bundle_pubkeys,
+                version: args.version,
+                targets_expires_days: args.targets_expires_days,
+                snapshot_expires_days: args.snapshot_expires_days,
+                timestamp_expires_days: args.timestamp_expires_days,
+                now_unix_secs: args.now_unix,
+                verify: args.verify,
+            })?;
+            println!(
+                "tuf_repo={} version={} consistent_snapshot={} targets={} verified={}",
+                report.out_dir.display(),
+                report.version,
+                report.consistent_snapshot,
+                report.targets.len(),
+                report.verified
             );
             Ok(())
         }
@@ -392,5 +496,57 @@ mod tests {
             err.contains("--registry-target"),
             "expected error mentioning --registry-target, got: {err}"
         );
+    }
+
+    #[test]
+    fn parses_tuf_init_and_tuf_build_cli_args() {
+        let cli_init = Cli::try_parse_from([
+            "xtask",
+            "tuf-init",
+            "--keys-dir",
+            "/tmp/keys",
+            "--out-dir",
+            "/tmp/repo",
+            "--expires-days",
+            "180",
+            "--no-consistent-snapshot",
+            "--force",
+            "--now-unix",
+            "1767225600",
+        ])
+        .expect("parse tuf-init");
+        let Commands::TufInit(init_args) = cli_init.command else {
+            panic!("expected TufInit");
+        };
+        assert_eq!(init_args.expires_days, 180);
+        assert!(init_args.no_consistent_snapshot);
+        assert!(init_args.force);
+        assert_eq!(init_args.now_unix, Some(1_767_225_600));
+
+        let cli_build = Cli::try_parse_from([
+            "xtask",
+            "tuf-build",
+            "--keys-dir",
+            "/tmp/keys",
+            "--bundles-dir",
+            "/tmp/bundles",
+            "--out-dir",
+            "/tmp/repo",
+            "--bundle-pubkey",
+            "/tmp/verifying.pub.hex",
+            "--version",
+            "2",
+            "--verify",
+        ])
+        .expect("parse tuf-build");
+        let Commands::TufBuild(build_args) = cli_build.command else {
+            panic!("expected TufBuild");
+        };
+        assert_eq!(build_args.version, 2);
+        assert_eq!(build_args.targets_expires_days, 90);
+        assert_eq!(build_args.snapshot_expires_days, 30);
+        assert_eq!(build_args.timestamp_expires_days, 7);
+        assert!(build_args.verify);
+        assert_eq!(build_args.bundle_pubkeys, vec!["/tmp/verifying.pub.hex"]);
     }
 }
