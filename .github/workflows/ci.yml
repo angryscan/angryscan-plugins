@@ -8,7 +8,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  ANGRYSCAN_REF: "feat/m3d-ocr-extractor"
+  ANGRYSCAN_REF: "main"
   PDFIUM_TAG: "chromium/8206"
   LIBARCHIVE_VERSION: "3.8.1"
   LIBARCHIVE_TARBALL_URL: "https://github.com/libarchive/libarchive/releases/download/v3.8.1/libarchive-3.8.1.tar.gz"
