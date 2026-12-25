@@ -11,7 +11,8 @@
 //!   without writing a truncated or corrupt Parquet file.
 
 use std::ffi::CStr;
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_plugin_sdk::{
     ExportDistinct, ExportDistinctV2, ExportFinding, ExportFindingV2, ExportObject,
@@ -31,6 +32,110 @@ const DEFAULT_ROW_GROUP_SIZE: usize = 65_536;
 const MIN_ROW_GROUP_SIZE: usize = 100;
 const MAX_ROW_GROUP_SIZE: usize = 1_000_000;
 const SINK_WRITE_CHUNK_BYTES: usize = 256 * 1024;
+/// Maximum capacity retained by [`SharedDrainBuffer`] after draining a row group to [`ExportSink`].
+const MAX_RETAINED_DRAIN_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct ZeroingBuffer {
+    bytes: Vec<u8>,
+    #[cfg(test)]
+    peak_len: usize,
+}
+
+impl ZeroingBuffer {
+    fn scrub_and_clear(&mut self) {
+        if !self.bytes.is_empty() {
+            self.bytes.fill(0);
+            std::hint::black_box(self.bytes.as_mut_slice());
+            self.bytes.clear();
+        }
+        if self.bytes.capacity() > MAX_RETAINED_DRAIN_BUFFER_BYTES {
+            self.bytes.shrink_to(MAX_RETAINED_DRAIN_BUFFER_BYTES);
+        }
+    }
+}
+
+impl Drop for ZeroingBuffer {
+    fn drop(&mut self) {
+        if !self.bytes.is_empty() {
+            self.bytes.fill(0);
+            std::hint::black_box(self.bytes.as_mut_slice());
+            self.bytes.clear();
+        }
+    }
+}
+
+/// Compact `Write + Send` shared in-memory drain buffer coupling [`ArrowWriter`] to [`ExportSink`]
+/// without unbounded `O(total_findings)` accumulation or disk/tmpfs spill.
+#[derive(Debug, Clone, Default)]
+struct SharedDrainBuffer {
+    inner: Arc<Mutex<ZeroingBuffer>>,
+}
+
+impl SharedDrainBuffer {
+    fn drain_to_sink(&self, sink: &mut ExportSink<'_>) -> SdkResult<()> {
+        struct ScrubGuard<'a>(&'a mut ZeroingBuffer);
+        impl Drop for ScrubGuard<'_> {
+            fn drop(&mut self) {
+                self.0.scrub_and_clear();
+            }
+        }
+
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.bytes.is_empty() {
+            if guard.bytes.capacity() > MAX_RETAINED_DRAIN_BUFFER_BYTES {
+                guard.bytes.shrink_to(MAX_RETAINED_DRAIN_BUFFER_BYTES);
+            }
+            return Ok(());
+        }
+        let scrub_guard = ScrubGuard(&mut guard);
+        for chunk in scrub_guard.0.bytes.chunks(SINK_WRITE_CHUNK_BYTES) {
+            if sink.is_cancelled() {
+                return Err(SdkError::io("export cancelled"));
+            }
+            sink.write_all(chunk)?;
+        }
+        Ok(())
+    }
+
+    fn scrub(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.scrub_and_clear();
+    }
+
+    #[cfg(test)]
+    fn peak_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peak_len
+    }
+
+    #[cfg(test)]
+    fn retained_capacity(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes
+            .capacity()
+    }
+}
+
+impl Write for SharedDrainBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.bytes.extend_from_slice(buf);
+        #[cfg(test)]
+        if guard.bytes.len() > guard.peak_len {
+            guard.peak_len = guard.bytes.len();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -68,11 +173,12 @@ pub struct ParquetExporter {
     config: ParquetExporterConfig,
 }
 
-/// Per-export buffered session writing row groups to an in-memory Parquet buffer and flushing
-/// to `ExportSink` strictly on successful `finish_export`.
+/// Per-export session streaming completed Parquet row groups through a bounded, zeroizing
+/// in-memory buffer into [`ExportSink`] during row-group flushes and `finish_export`.
 pub struct ParquetExportSession {
     schema: SchemaRef,
-    writer: ArrowWriter<Vec<u8>>,
+    writer: ArrowWriter<SharedDrainBuffer>,
+    drain_buf: SharedDrainBuffer,
     row_group_size: usize,
     buffered_rows: usize,
     cols: ColumnBuilders,
@@ -210,14 +316,19 @@ fn export_schema() -> SchemaRef {
 }
 
 impl ParquetExportSession {
-    fn maybe_flush_batch(&mut self) -> SdkResult<()> {
+    fn maybe_flush_batch(&mut self, sink: &mut ExportSink<'_>) -> SdkResult<()> {
         if self.buffered_rows >= self.row_group_size {
-            self.flush_batch()?;
+            self.flush_batch(sink)?;
         }
         Ok(())
     }
 
-    fn flush_batch(&mut self) -> SdkResult<()> {
+    fn flush_batch(&mut self, sink: &mut ExportSink<'_>) -> SdkResult<()> {
+        self.write_pending_batch()?;
+        self.drain_buf.drain_to_sink(sink)
+    }
+
+    fn write_pending_batch(&mut self) -> SdkResult<()> {
         if self.buffered_rows == 0 {
             return Ok(());
         }
@@ -294,15 +405,18 @@ impl ExporterPlugin for ParquetExporter {
                 Some(meta_str.to_owned()),
             )]));
         }
-        let writer =
-            ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props_builder.build()))
-                .map_err(|err| {
-                    SdkError::io(format!("failed to initialize Parquet writer: {err}"))
-                })?;
+        let drain_buf = SharedDrainBuffer::default();
+        let writer = ArrowWriter::try_new(
+            drain_buf.clone(),
+            Arc::clone(&schema),
+            Some(props_builder.build()),
+        )
+        .map_err(|err| SdkError::io(format!("failed to initialize Parquet writer: {err}")))?;
 
         Ok(ParquetExportSession {
             schema,
             writer,
+            drain_buf,
             row_group_size: self.config.row_group_size,
             buffered_rows: 0,
             cols: ColumnBuilders::new(),
@@ -382,7 +496,7 @@ impl ExporterPlugin for ParquetExporter {
         c.affected_object_count.append_null();
 
         session.buffered_rows += 1;
-        session.maybe_flush_batch()
+        session.maybe_flush_batch(sink)
     }
 
     fn write_finding(
@@ -448,7 +562,7 @@ impl ExporterPlugin for ParquetExporter {
         c.affected_object_count.append_null();
 
         session.buffered_rows += 1;
-        session.maybe_flush_batch()
+        session.maybe_flush_batch(sink)
     }
 
     fn write_distinct(
@@ -510,7 +624,7 @@ impl ExporterPlugin for ParquetExporter {
             .append_value(distinct.affected_object_count);
 
         session.buffered_rows += 1;
-        session.maybe_flush_batch()
+        session.maybe_flush_batch(sink)
     }
 
     fn finish_export(
@@ -519,26 +633,29 @@ impl ExporterPlugin for ParquetExporter {
         sink: &mut ExportSink<'_>,
     ) -> SdkResult<()> {
         if sink.is_cancelled() {
+            session.drain_buf.scrub();
             return Err(SdkError::io("export cancelled"));
         }
-        session.flush_batch()?;
-        let parquet_bytes = session
+        session.write_pending_batch()?;
+        let drain_buf = session.drain_buf.clone();
+        session
             .writer
-            .into_inner()
+            .close()
             .map_err(|err| SdkError::io(format!("failed to finalize Parquet file: {err}")))?;
-
-        for chunk in parquet_bytes.chunks(SINK_WRITE_CHUNK_BYTES) {
-            if sink.is_cancelled() {
-                return Err(SdkError::io("export cancelled"));
-            }
-            sink.write_all(chunk)?;
-        }
+        drain_buf.drain_to_sink(sink)?;
         sink.flush()
     }
 
     fn abort_export(&self, session: Self::ExportSession, _sink: &mut ExportSink<'_>) {
-        // Drop buffered ArrowWriter and internal Vec<u8> cleanly without writing to sink.
-        drop(session);
+        let ParquetExportSession {
+            writer,
+            drain_buf,
+            cols,
+            ..
+        } = session;
+        drop(cols);
+        drop(writer);
+        drain_buf.scrub();
     }
 }
 
@@ -561,11 +678,13 @@ mod tests {
         ExportDistinctV2, ExportFindingV2, ExportObjectStatus, ExportObjectV2, ExportSink,
         ExporterPlugin, HostContext, NativePlugin, SdkResult, Severity,
     };
-    use arrow_array::{Array, StringArray};
+    use arrow_array::{Array, StringArray, UInt64Array};
     use bytes::Bytes;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-    use super::ParquetExporter;
+    use super::{
+        MAX_RETAINED_DRAIN_BUFFER_BYTES, ParquetExporter, SharedDrainBuffer, export_schema,
+    };
 
     #[derive(Default)]
     struct MemExportSink {
@@ -729,5 +848,493 @@ mod tests {
         let mut sink3 = ExportSink::new(&mut cancel_sink);
         plugin.abort_export(session2, &mut sink3);
         assert_eq!(cancel_sink.bytes.len(), 0);
+    }
+
+    #[test]
+    fn supports_streaming_constant_remains_false() {
+        const {
+            assert!(!ParquetExporter::SUPPORTS_STREAMING);
+        }
+    }
+
+    #[test]
+    fn begin_then_abort_export_writes_zero_bytes_even_with_buffered_rows() {
+        let host = HostContext::empty();
+        let plugin =
+            ParquetExporter::init(&host, br#"{"row_group_size":100}"#).expect("init exporter");
+
+        // Immediate begin -> abort (v1 & v2) writes 0 bytes despite ArrowWriter's PAR1 header
+        // flushing into SharedDrainBuffer when ArrowWriter's internal BufWriter drops.
+        let mut mem_sink = MemExportSink::default();
+        let probe = {
+            let mut sink = ExportSink::new(&mut mem_sink);
+            let session = plugin
+                .begin_export(br#"{"scan_id":"01ABORT"}"#, &mut sink)
+                .expect("begin_export");
+            let probe = session.drain_buf.clone();
+            plugin.abort_export(session, &mut sink);
+            probe
+        };
+        assert_eq!(probe.peak_len(), 4);
+        assert_eq!(mem_sink.bytes.len(), 0);
+        assert!(!mem_sink.flushed);
+
+        // Partial row group (< 100 rows) -> abort also writes 0 bytes to sink.
+        let mut partial_sink = MemExportSink::default();
+        {
+            let mut sink = ExportSink::new(&mut partial_sink);
+            let mut session = plugin
+                .begin_export_v2(&host, &[], &mut sink)
+                .expect("begin_export_v2");
+            for id in 0..99_u64 {
+                plugin
+                    .write_object_v2(
+                        &mut session,
+                        &ExportObjectV2 {
+                            status: ExportObjectStatus::Clean,
+                            object_id: id,
+                            source_uri: "file:///tmp/clean",
+                            format: Some("text"),
+                            total_bytes: 64,
+                            finding_count: 0,
+                            scanned_bytes: 64,
+                            distinct_value_count: 0,
+                            skip_reason: None,
+                            error_message: None,
+                        },
+                        &mut sink,
+                    )
+                    .expect("write_object_v2");
+            }
+            plugin.abort_export(session, &mut sink);
+        }
+        assert_eq!(partial_sink.bytes.len(), 0);
+        assert!(!partial_sink.flushed);
+    }
+
+    #[test]
+    fn empty_export_produces_valid_zero_row_parquet_file() {
+        let host = HostContext::empty();
+        let plugin = ParquetExporter::init(&host, &[]).expect("init");
+        let mut mem_sink = MemExportSink::default();
+        let session = {
+            let mut sink = ExportSink::new(&mut mem_sink);
+            plugin
+                .begin_export_v2(&host, br#"{"scan_id":"01EMPTY"}"#, &mut sink)
+                .expect("begin_export_v2")
+        };
+        assert_eq!(mem_sink.bytes.len(), 0);
+        {
+            let mut sink = ExportSink::new(&mut mem_sink);
+            plugin
+                .finish_export(session, &mut sink)
+                .expect("finish_export");
+        }
+        assert!(mem_sink.flushed);
+        assert!(mem_sink.bytes.starts_with(b"PAR1"));
+        assert!(mem_sink.bytes.ends_with(b"PAR1"));
+
+        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(mem_sink.bytes))
+            .expect("open 0-row parquet");
+        assert_eq!(builder.schema().fields(), export_schema().fields());
+        assert_eq!(builder.metadata().file_metadata().num_rows(), 0);
+        let kv = builder
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .expect("kv metadata");
+        assert!(kv.iter().any(|entry| entry.key == "ads.scan_meta_json"
+            && entry.value.as_deref() == Some(r#"{"scan_id":"01EMPTY"}"#)));
+        let mut reader = builder.build().expect("build 0-row reader");
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn streams_multiple_row_groups_incrementally_and_bounds_drain_buffer() {
+        use std::io::Write as _;
+
+        let host = HostContext::empty();
+        let plugin = ParquetExporter::init(
+            &host,
+            br#"{"compression":"uncompressed","row_group_size":100}"#,
+        )
+        .expect("init");
+
+        let mut mem_sink = MemExportSink::default();
+        let mut session = {
+            let mut sink = ExportSink::new(&mut mem_sink);
+            plugin
+                .begin_export_v2(&host, br#"{"scan_id":"01STREAM"}"#, &mut sink)
+                .expect("begin_export_v2")
+        };
+        let drain_probe = session.drain_buf.clone();
+        assert_eq!(
+            mem_sink.bytes.len(),
+            0,
+            "begin_export must not drain PAR1 to sink"
+        );
+
+        let mut checkpoints = Vec::new();
+        // Write 350 rows across 3 full row groups (100 each) + 1 trailing row group (50 rows).
+        for idx in 0..350_u64 {
+            let uri = format!("file:///data/{idx:0128}/item_{idx}.txt");
+            {
+                let mut sink = ExportSink::new(&mut mem_sink);
+                match idx % 3 {
+                    0 => {
+                        plugin
+                            .write_object_v2(
+                                &mut session,
+                                &ExportObjectV2 {
+                                    status: ExportObjectStatus::Affected,
+                                    object_id: idx,
+                                    source_uri: &uri,
+                                    format: Some("text"),
+                                    total_bytes: 1000 + idx,
+                                    finding_count: 1,
+                                    scanned_bytes: 1000 + idx,
+                                    distinct_value_count: 1,
+                                    skip_reason: None,
+                                    error_message: None,
+                                },
+                                &mut sink,
+                            )
+                            .expect("write_object_v2");
+                    }
+                    1 => {
+                        plugin
+                            .write_finding_v2(
+                                &mut session,
+                                &ExportFindingV2 {
+                                    severity: Severity::Critical,
+                                    confidence_bp: 9900,
+                                    object_id: idx,
+                                    source_uri: &uri,
+                                    format: Some("text"),
+                                    detector_key: "global.email",
+                                    detector_name: "Email",
+                                    category: "pii",
+                                    jurisdiction: Some("global"),
+                                    masked_preview: "u***@example.org",
+                                    locator: &format!("byte:{idx}..{}", idx + 16),
+                                    sanitized_context: Some("email=[REDACTED]"),
+                                    raw_value: Some(&format!("user{idx}@example.org")),
+                                    reveal_status: 1,
+                                    value_hmac: Some(&format!("{idx:064x}")),
+                                },
+                                &mut sink,
+                            )
+                            .expect("write_finding_v2");
+                    }
+                    _ => {
+                        plugin
+                            .write_distinct_v2(
+                                &mut session,
+                                &ExportDistinctV2 {
+                                    severity: Severity::Medium,
+                                    total_count: idx + 1,
+                                    affected_object_count: 1,
+                                    detector_key: "global.email",
+                                    detector_name: "Email",
+                                    category: "pii",
+                                    masked_preview: "u***@example.org",
+                                    raw_value: Some(&format!("distinct{idx}@example.org")),
+                                    reveal_status: 1,
+                                    value_hmac: Some(&format!("{idx:064x}")),
+                                },
+                                &mut sink,
+                            )
+                            .expect("write_distinct_v2");
+                    }
+                }
+            }
+
+            if idx == 98 {
+                assert_eq!(
+                    mem_sink.bytes.len(),
+                    0,
+                    "no bytes drained before first row group completes"
+                );
+            }
+            if matches!(idx, 99 | 199 | 299 | 349) {
+                checkpoints.push(mem_sink.bytes.len());
+            }
+        }
+
+        // Verify strictly increasing incremental bytes received BEFORE finish_export.
+        assert!(
+            checkpoints[0] > 4,
+            "first row group + PAR1 header must be drained at row 100"
+        );
+        assert!(mem_sink.bytes.starts_with(b"PAR1"));
+        assert!(checkpoints[1] > checkpoints[0]);
+        assert!(checkpoints[2] > checkpoints[1]);
+        assert_eq!(
+            checkpoints[3], checkpoints[2],
+            "partial 4th row group remains buffered until finish_export"
+        );
+        assert!(
+            drain_probe.peak_len() < checkpoints[2],
+            "shared drain buffer peak ({}) must stay strictly smaller than cumulative output ({})",
+            drain_probe.peak_len(),
+            checkpoints[2]
+        );
+
+        {
+            let mut sink = ExportSink::new(&mut mem_sink);
+            plugin
+                .finish_export(session, &mut sink)
+                .expect("finish_export");
+        }
+        assert!(mem_sink.flushed);
+        assert!(mem_sink.bytes.len() > checkpoints[2]);
+        assert!(mem_sink.bytes.ends_with(b"PAR1"));
+
+        // Decode concatenated bytes and verify exact schema, row groups, and row contents.
+        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(mem_sink.bytes))
+            .expect("open streamed parquet");
+        assert_eq!(builder.schema().fields(), export_schema().fields());
+        assert_eq!(builder.metadata().num_row_groups(), 4);
+        let rg_rows: Vec<i64> = builder
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(parquet::file::metadata::RowGroupMetaData::num_rows)
+            .collect();
+        assert_eq!(rg_rows, vec![100, 100, 100, 50]);
+
+        let reader = builder.build().expect("build reader");
+        let mut decoded_rows = 0_u64;
+        for batch in reader {
+            let batch = batch.expect("valid record batch");
+            let record_types = batch
+                .column_by_name("record_type")
+                .expect("record_type")
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+            let object_ids = batch
+                .column_by_name("object_id")
+                .expect("object_id")
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .expect("u64");
+            let raw_values = batch
+                .column_by_name("raw_value")
+                .expect("raw_value")
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+
+            for row in 0..batch.num_rows() {
+                let idx = decoded_rows;
+                match idx % 3 {
+                    0 => {
+                        assert_eq!(record_types.value(row), "object");
+                        assert_eq!(object_ids.value(row), idx);
+                        assert!(raw_values.is_null(row));
+                    }
+                    1 => {
+                        assert_eq!(record_types.value(row), "finding");
+                        assert_eq!(object_ids.value(row), idx);
+                        assert_eq!(raw_values.value(row), format!("user{idx}@example.org"));
+                    }
+                    _ => {
+                        assert_eq!(record_types.value(row), "distinct");
+                        assert!(object_ids.is_null(row));
+                        assert_eq!(raw_values.value(row), format!("distinct{idx}@example.org"));
+                    }
+                }
+                decoded_rows += 1;
+            }
+        }
+        assert_eq!(decoded_rows, 350);
+
+        // Verify oversized drain buffer capacity shrinks back to MAX_RETAINED_DRAIN_BUFFER_BYTES.
+        let mut big_buf = SharedDrainBuffer::default();
+        let payload = vec![0xAB_u8; MAX_RETAINED_DRAIN_BUFFER_BYTES + 2 * 1024 * 1024];
+        big_buf.write_all(&payload).expect("write oversized chunk");
+        assert!(big_buf.retained_capacity() > MAX_RETAINED_DRAIN_BUFFER_BYTES);
+        let mut cap_sink_backing = MemExportSink::default();
+        let mut cap_sink = ExportSink::new(&mut cap_sink_backing);
+        big_buf.drain_to_sink(&mut cap_sink).expect("drain big_buf");
+        assert_eq!(cap_sink_backing.bytes.len(), payload.len());
+        assert!(big_buf.retained_capacity() <= MAX_RETAINED_DRAIN_BUFFER_BYTES);
+    }
+
+    #[derive(Default)]
+    struct BenchCountingSink {
+        total_bytes: usize,
+        write_calls: usize,
+    }
+
+    impl ExportSinkOps for BenchCountingSink {
+        fn write(&mut self, bytes: &[u8]) -> SdkResult<()> {
+            self.total_bytes += bytes.len();
+            self.write_calls += 1;
+            std::hint::black_box(bytes);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> SdkResult<()> {
+            Ok(())
+        }
+
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    fn read_proc_status_kib(key: &str) -> Option<u64> {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix(key) {
+                let num = rest.split_whitespace().next()?;
+                return num.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    fn fill_pseudo_hex(seed: &mut u64, out: &mut [u8]) {
+        const LUT: &[u8; 16] = b"0123456789abcdef";
+        let mut s = *seed;
+        for chunk in out.chunks_mut(16) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let mut v = s;
+            for b in chunk {
+                *b = LUT[(v & 0xF) as usize];
+                v >>= 4;
+            }
+        }
+        *seed = s;
+    }
+
+    #[test]
+    #[ignore = "release benchmark: cargo test --release -p ads-exporter-parquet -- --ignored --nocapture"]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn bench_export_500k_rows_streaming_memory() {
+        const TOTAL_ROWS: usize = 500_000;
+        let host = HostContext::empty();
+        let plugin = ParquetExporter::init(&host, &[]).expect("init default exporter");
+
+        let rss_before_kib = read_proc_status_kib("VmRSS:").unwrap_or(0);
+        let hwm_before_kib = read_proc_status_kib("VmHWM:").unwrap_or(0);
+
+        let mut counting_sink = BenchCountingSink::default();
+        let start = std::time::Instant::now();
+        let mut peak_rss_during_kib = rss_before_kib;
+
+        let (session, drain_probe) = {
+            let mut sink = ExportSink::new(&mut counting_sink);
+            let mut session = plugin
+                .begin_export_v2(&host, br#"{"scan_id":"01BENCH500K"}"#, &mut sink)
+                .expect("begin_export_v2");
+            let drain_probe = session.drain_buf.clone();
+
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut uri_buf = *b"file:///srv/data/obj_00000000000000000000000000000000.parquet";
+            let mut loc_buf = [0u8; 64];
+            let mut ctx_buf = [0u8; 128];
+            let mut hmac_buf = [0u8; 64];
+
+            for i in 0..TOTAL_ROWS {
+                fill_pseudo_hex(&mut seed, &mut uri_buf[21..53]);
+                fill_pseudo_hex(&mut seed, &mut loc_buf);
+                fill_pseudo_hex(&mut seed, &mut ctx_buf);
+                fill_pseudo_hex(&mut seed, &mut hmac_buf);
+
+                let source_uri = std::str::from_utf8(&uri_buf).expect("ascii");
+                let locator = std::str::from_utf8(&loc_buf).expect("ascii");
+                let sanitized_context = std::str::from_utf8(&ctx_buf).expect("ascii");
+                let value_hmac = std::str::from_utf8(&hmac_buf).expect("ascii");
+
+                plugin
+                    .write_finding_v2(
+                        &mut session,
+                        &ExportFindingV2 {
+                            severity: Severity::High,
+                            confidence_bp: 9500,
+                            object_id: (i / 10) as u64,
+                            source_uri,
+                            format: Some("parquet"),
+                            detector_key: "global.secret_token",
+                            detector_name: "Secret Token",
+                            category: "credentials",
+                            jurisdiction: Some("global"),
+                            masked_preview: "tok_****_redacted",
+                            locator,
+                            sanitized_context: Some(sanitized_context),
+                            raw_value: None,
+                            reveal_status: 0,
+                            value_hmac: Some(value_hmac),
+                        },
+                        &mut sink,
+                    )
+                    .expect("write_finding_v2");
+
+                if (i + 1) % 65_536 == 0
+                    && let Some(rss) = read_proc_status_kib("VmRSS:")
+                {
+                    peak_rss_during_kib = peak_rss_during_kib.max(rss);
+                }
+            }
+            (session, drain_probe)
+        };
+
+        let bytes_before_finish = counting_sink.total_bytes;
+        let writes_before_finish = counting_sink.write_calls;
+        if let Some(rss) = read_proc_status_kib("VmRSS:") {
+            peak_rss_during_kib = peak_rss_during_kib.max(rss);
+        }
+
+        let mut sink = ExportSink::new(&mut counting_sink);
+        plugin
+            .finish_export(session, &mut sink)
+            .expect("finish_export");
+        let elapsed = start.elapsed();
+
+        let rss_after_kib = read_proc_status_kib("VmRSS:").unwrap_or(0);
+        let hwm_after_kib = read_proc_status_kib("VmHWM:").unwrap_or(0);
+        let peak_drain_buf_bytes = drain_probe.peak_len();
+        let retained_drain_cap_bytes = drain_probe.retained_capacity();
+        let rows_per_sec = TOTAL_ROWS as f64 / elapsed.as_secs_f64();
+
+        println!(
+            "BENCH ads-exporter-parquet ({TOTAL_ROWS} rows): elapsed={:.3}s, rows/s={:.0}, \
+             total_bytes={}, bytes_before_finish={} ({:.1}%), writes_before_finish={}, \
+             total_writes={}, peak_drain_buf={}B, retained_drain_cap={}B, \
+             rss_before={}KiB, peak_rss_during={}KiB, rss_after={}KiB, \
+             hwm_before={}KiB, hwm_after={}KiB (hwm_delta=+{}KiB)",
+            elapsed.as_secs_f64(),
+            rows_per_sec,
+            counting_sink.total_bytes,
+            bytes_before_finish,
+            (bytes_before_finish as f64 / counting_sink.total_bytes.max(1) as f64) * 100.0,
+            writes_before_finish,
+            counting_sink.write_calls,
+            peak_drain_buf_bytes,
+            retained_drain_cap_bytes,
+            rss_before_kib,
+            peak_rss_during_kib,
+            rss_after_kib,
+            hwm_before_kib,
+            hwm_after_kib,
+            hwm_after_kib.saturating_sub(hwm_before_kib),
+        );
+
+        assert!(
+            bytes_before_finish > (counting_sink.total_bytes * 80) / 100,
+            "expected >80% of Parquet bytes drained incrementally prior to finish_export"
+        );
+        assert!(
+            peak_drain_buf_bytes < counting_sink.total_bytes / 4,
+            "expected O(1 row_group) peak drain buffer ({peak_drain_buf_bytes} B) << total output ({} B)",
+            counting_sink.total_bytes
+        );
+        assert!(retained_drain_cap_bytes <= MAX_RETAINED_DRAIN_BUFFER_BYTES);
     }
 }
