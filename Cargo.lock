@@ -354,16 +354,9 @@ dependencies = [
 name = "ads-extract"
 version = "0.1.0"
 dependencies = [
- "ads-detect",
- "ads-engine-rust",
  "ads-mem",
- "ads-pack",
- "ads-pattern",
- "ads-plugin",
- "ads-reveal",
  "ads-sink",
  "ads-types",
- "ads-validate",
  "bzip2-rs",
  "chardetng",
  "encoding_rs",
@@ -377,6 +370,20 @@ dependencies = [
  "simdutf8",
  "struson",
  "tar",
+ "tempfile",
+]
+
+[[package]]
+name = "ads-extract-reveal"
+version = "0.1.0"
+dependencies = [
+ "ads-extract",
+ "ads-mem",
+ "ads-reveal",
+ "ads-types",
+ "ads-validate",
+ "memchr",
+ "quick-xml 0.41.0",
  "tempfile",
  "zeroize",
 ]
@@ -560,6 +567,7 @@ dependencies = [
  "ads-detect",
  "ads-export",
  "ads-extract",
+ "ads-extract-reveal",
  "ads-flow",
  "ads-mem",
  "ads-pack",
