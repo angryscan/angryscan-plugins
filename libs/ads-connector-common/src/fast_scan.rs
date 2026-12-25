@@ -1,4 +1,6 @@
-//! Row and byte budget limiter for `FastScan` database/object sampling.
+//! Row and byte budget limiter and tabular row construction helpers for `FastScan` sampling.
+
+use ads_plugin_sdk::traits::{OwnedLocatorSegment, OwnedRecordField, OwnedRecordRow};
 
 /// Tracks row and byte consumption against optional `FastScan` ceilings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -68,6 +70,63 @@ impl FastScanLimiter {
     }
 }
 
+/// Computes the effective row batch limit clamped against the remaining [`FastScanLimiter`] row budget.
+#[must_use]
+pub fn effective_batch_limit(batch_size: usize, limiter: &FastScanLimiter) -> u64 {
+    let base = u64::try_from(batch_size).unwrap_or(500);
+    match limiter.max_rows {
+        Some(max_rows) => base.min(max_rows.saturating_sub(limiter.rows)),
+        None => base,
+    }
+}
+
+/// Estimates row byte size, reserves budget against `limiter`, and constructs an
+/// [`OwnedRecordRow`] skipping `None` (`NULL`) cell values.
+pub fn build_record_row(
+    schema: Option<&str>,
+    table: &str,
+    col_names: &[String],
+    values: Vec<Option<String>>,
+    row_locator: Option<&str>,
+    limiter: &mut FastScanLimiter,
+) -> Option<OwnedRecordRow> {
+    let estimated_bytes: u64 = values
+        .iter()
+        .filter_map(|v| {
+            v.as_ref()
+                .map(|s| u64::try_from(s.len()).unwrap_or(u64::MAX))
+        })
+        .fold(0_u64, u64::saturating_add);
+
+    if !limiter.allow_row(estimated_bytes) {
+        return None;
+    }
+
+    let mut fields = Vec::with_capacity(col_names.len());
+    for (col_name, maybe_val) in col_names.iter().zip(values) {
+        let Some(value) = maybe_val else {
+            continue;
+        };
+        let locator_segments = match row_locator {
+            Some(loc) => vec![OwnedLocatorSegment::DbRecord {
+                schema: schema.map(str::to_owned),
+                table: table.to_owned(),
+                row_locator: loc.to_owned(),
+                column: col_name.clone(),
+                byte_range: None,
+            }],
+            None => Vec::new(),
+        };
+        fields.push(OwnedRecordField {
+            name: col_name.clone(),
+            value,
+            locator_segments,
+        });
+    }
+
+    Some(OwnedRecordRow { fields })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +175,70 @@ mod tests {
         assert!(!limiter.allow_row(u64::MAX));
         assert_eq!(limiter.rows, 1);
         assert_eq!(limiter.bytes, 10);
+    }
+
+    #[test]
+    fn effective_batch_limit_and_build_record_row_skip_nulls_and_attach_locators() {
+        let mut limiter = FastScanLimiter::new(Some(2), Some(15));
+        assert_eq!(effective_batch_limit(500, &limiter), 2);
+        assert_eq!(
+            effective_batch_limit(100, &FastScanLimiter::new(None, None)),
+            100
+        );
+
+        let cols = vec![String::from("id"), String::from("email")];
+        let row1 = build_record_row(
+            Some("public"),
+            "users",
+            &cols,
+            vec![Some(String::from("1")), None],
+            Some("loc1"),
+            &mut limiter,
+        )
+        .expect("row1 allowed");
+        assert_eq!(row1.fields.len(), 1);
+        assert_eq!(row1.fields[0].name, "id");
+        assert_eq!(row1.fields[0].value, "1");
+        assert_eq!(
+            row1.fields[0].locator_segments,
+            vec![OwnedLocatorSegment::DbRecord {
+                schema: Some(String::from("public")),
+                table: String::from("users"),
+                row_locator: String::from("loc1"),
+                column: String::from("id"),
+                byte_range: None,
+            }]
+        );
+        assert_eq!(effective_batch_limit(500, &limiter), 1);
+
+        // Exceeds byte budget (1 + 17 > 15)
+        assert!(
+            build_record_row(
+                None,
+                "users",
+                &cols,
+                vec![
+                    Some(String::from("2")),
+                    Some(String::from("0123456789abcdef"))
+                ],
+                None,
+                &mut limiter,
+            )
+            .is_none()
+        );
+
+        // Fits remaining budget without row_locator
+        let row2 = build_record_row(
+            None,
+            "users",
+            &cols,
+            vec![Some(String::from("2")), Some(String::from("ok"))],
+            None,
+            &mut limiter,
+        )
+        .expect("row2 allowed");
+        assert_eq!(row2.fields.len(), 2);
+        assert_eq!(row2.fields[0].locator_segments, Vec::new());
+        assert_eq!(effective_batch_limit(500, &limiter), 0);
     }
 }

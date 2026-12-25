@@ -59,6 +59,31 @@ impl PathGlobFilter {
     }
 }
 
+/// Compiles a [`PathGlobFilter`] from base include/exclude patterns extended with optional
+/// JSON-encoded `Vec<String>` overrides (`include_globs_json` / `exclude_globs_json`).
+pub fn compile_glob_filter(
+    base_includes: &[String],
+    base_excludes: &[String],
+    include_globs_json: Option<&str>,
+    exclude_globs_json: Option<&str>,
+) -> Result<PathGlobFilter, SdkError> {
+    let mut includes = base_includes.to_vec();
+    let mut excludes = base_excludes.to_vec();
+    if let Some(raw) = include_globs_json {
+        let extra: Vec<String> = serde_json::from_str(raw).map_err(|err| {
+            SdkError::invalid_argument(format!("invalid include_globs_json: {err}"))
+        })?;
+        includes.extend(extra);
+    }
+    if let Some(raw) = exclude_globs_json {
+        let extra: Vec<String> = serde_json::from_str(raw).map_err(|err| {
+            SdkError::invalid_argument(format!("invalid exclude_globs_json: {err}"))
+        })?;
+        excludes.extend(extra);
+    }
+    PathGlobFilter::compile(&includes, &excludes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +114,32 @@ mod tests {
     fn invalid_glob_returns_error() {
         let empty: [&str; 0] = [];
         assert!(PathGlobFilter::compile(&["[unclosed"], &empty).is_err());
+    }
+
+    #[test]
+    fn compile_glob_filter_merges_json_overrides_and_rejects_malformed_json() {
+        let base_inc = vec![String::from("docs/**")];
+        let base_exc = vec![String::from("**/*.tmp")];
+        let filter = compile_glob_filter(
+            &base_inc,
+            &base_exc,
+            Some(r#"["reports/**"]"#),
+            Some(r#"["**/secret.txt"]"#),
+        )
+        .expect("compile merged filter");
+
+        assert!(filter.is_allowed("docs/readme.md"));
+        assert!(filter.is_allowed("reports/q4.csv"));
+        assert!(!filter.is_allowed("other/file.txt"));
+        assert!(!filter.is_allowed("docs/cache.tmp"));
+        assert!(!filter.is_allowed("reports/secret.txt"));
+
+        let inc_err = compile_glob_filter(&base_inc, &base_exc, Some("not-json"), None)
+            .expect_err("malformed include_globs_json");
+        assert!(format!("{inc_err:?}").contains("invalid include_globs_json"));
+
+        let exc_err = compile_glob_filter(&base_inc, &base_exc, None, Some("{bad}"))
+            .expect_err("malformed exclude_globs_json");
+        assert!(format!("{exc_err:?}").contains("invalid exclude_globs_json"));
     }
 }

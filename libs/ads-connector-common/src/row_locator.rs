@@ -1,6 +1,7 @@
-//! Deterministic opaque codec for `DbRecord.row_locator`.
+//! Deterministic opaque codec and Reveal segment helpers for `DbRecord.row_locator`.
 
 use ads_plugin_sdk::SdkError;
+use ads_types::LocatorSegment;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,104 @@ pub fn decode_row_locator(encoded: &str) -> Result<Vec<(String, TypedKeyValue)>,
     Ok(envelope.k)
 }
 
+/// Parsed `DbRecord` Reveal target extracted from `segments_json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevealTarget {
+    /// Optional schema / database name (`schema` in `LocatorSegment::DbRecord`).
+    pub schema: Option<String>,
+    /// Table or collection name.
+    pub table: String,
+    /// Column or field path name.
+    pub column: String,
+    /// Decoded key pairs for the lookup predicate.
+    pub keys: Vec<(String, TypedKeyValue)>,
+    /// Optional UTF-8 byte range slice within the cell value.
+    pub byte_range: Option<(u64, u64)>,
+}
+
+/// Parses `segments_json` (`Vec<LocatorSegment>`) into a [`RevealTarget`].
+///
+/// When `required_schema_connector` is `Some(label)`, every `DbRecord` segment must carry a
+/// non-`None` `schema` field.
+pub fn parse_reveal_segments(
+    segments_json: &[u8],
+    required_schema_connector: Option<&str>,
+) -> Result<RevealTarget, SdkError> {
+    let segments: Vec<LocatorSegment> = serde_json::from_slice(segments_json).map_err(|err| {
+        SdkError::invalid_argument(format!("invalid locator segments JSON: {err}"))
+    })?;
+
+    let mut target: Option<RevealTarget> = None;
+    let mut trailing_span: Option<(u64, u64)> = None;
+
+    for seg in segments {
+        match seg {
+            LocatorSegment::DbRecord {
+                schema,
+                table,
+                row_locator,
+                column,
+                byte_range,
+            } => {
+                if let Some(connector_label) = required_schema_connector
+                    && schema.is_none()
+                {
+                    return Err(SdkError::invalid_argument(format!(
+                        "{connector_label} DbRecord locator must include database in schema field"
+                    )));
+                }
+                let keys = decode_row_locator(&row_locator)?;
+                target = Some(RevealTarget {
+                    schema,
+                    table,
+                    column,
+                    keys,
+                    byte_range,
+                });
+            }
+            LocatorSegment::Utf8Span { start, end } => {
+                trailing_span = Some((start, end));
+            }
+            _ => {}
+        }
+    }
+
+    let mut resolved = target.ok_or_else(|| {
+        SdkError::invalid_argument("locator segments must contain a DbRecord segment")
+    })?;
+    if resolved.byte_range.is_none() {
+        resolved.byte_range = trailing_span;
+    }
+    Ok(resolved)
+}
+
+/// Applies an optional `[start, end)` byte range to a UTF-8 cell value, verifying bounds and
+/// UTF-8 character boundaries.
+pub fn slice_utf8_bytes(value: &str, byte_range: Option<(u64, u64)>) -> Result<&[u8], SdkError> {
+    let bytes = value.as_bytes();
+    match byte_range {
+        None => Ok(bytes),
+        Some((start, end)) => {
+            let start_usize = usize::try_from(start)
+                .map_err(|_| SdkError::invalid_argument("byte_range start overflows usize"))?;
+            let end_usize = usize::try_from(end)
+                .map_err(|_| SdkError::invalid_argument("byte_range end overflows usize"))?;
+            if start_usize > end_usize || end_usize > bytes.len() {
+                return Err(SdkError::invalid_argument(format!(
+                    "byte_range [{start}, {end}) out of bounds for {} bytes",
+                    bytes.len()
+                )));
+            }
+            if !value.is_char_boundary(start_usize) || !value.is_char_boundary(end_usize) {
+                return Err(SdkError::invalid_argument(format!(
+                    "byte_range [{start}, {end}) does not fall on UTF-8 character boundaries"
+                )));
+            }
+            Ok(&bytes[start_usize..end_usize])
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +284,71 @@ mod tests {
             TypedKeyValue::String("x".repeat(MAX_ROW_LOCATOR_BYTES)),
         )];
         assert!(encode_row_locator(&huge_val).is_err());
+    }
+
+    #[test]
+    fn parses_reveal_segments_with_optional_and_required_schema_and_trailing_span() {
+        let row_locator =
+            encode_row_locator(&[(String::from("id"), TypedKeyValue::Int(7))]).expect("locator");
+        let segments = vec![
+            LocatorSegment::DbRecord {
+                schema: None,
+                table: String::from("customers"),
+                row_locator: row_locator.clone(),
+                column: String::from("notes"),
+                byte_range: None,
+            },
+            LocatorSegment::Utf8Span { start: 1, end: 4 },
+        ];
+        let json = serde_json::to_vec(&segments).expect("json");
+
+        let optional = parse_reveal_segments(&json, None).expect("optional schema");
+        assert_eq!(optional.schema, None);
+        assert_eq!(optional.table, "customers");
+        assert_eq!(optional.column, "notes");
+        assert_eq!(optional.byte_range, Some((1, 4)));
+
+        let err = parse_reveal_segments(&json, Some("ClickHouse")).expect_err("missing schema");
+        assert!(
+            format!("{err:?}")
+                .contains("ClickHouse DbRecord locator must include database in schema field")
+        );
+
+        let with_schema = serde_json::to_vec(&vec![
+            LocatorSegment::DbRecord {
+                schema: Some(String::from("analytics")),
+                table: String::from("events"),
+                row_locator,
+                column: String::from("email"),
+                byte_range: Some((0, 5)),
+            },
+            LocatorSegment::Utf8Span { start: 1, end: 3 },
+        ])
+        .expect("json");
+        let required =
+            parse_reveal_segments(&with_schema, Some("ClickHouse")).expect("required schema");
+        assert_eq!(required.schema.as_deref(), Some("analytics"));
+        // Explicit DbRecord byte_range takes precedence over trailing Utf8Span.
+        assert_eq!(required.byte_range, Some((0, 5)));
+
+        assert!(parse_reveal_segments(b"not-json", None).is_err());
+        assert!(parse_reveal_segments(b"[]", None).is_err());
+    }
+
+    #[test]
+    fn slices_utf8_bytes_with_bounds_and_char_boundary_checks() {
+        assert_eq!(slice_utf8_bytes("alice", None).expect("full"), b"alice");
+        assert_eq!(
+            slice_utf8_bytes("alice@example.com", Some((0, 5))).expect("prefix"),
+            b"alice"
+        );
+        assert_eq!(
+            slice_utf8_bytes("Привет", Some((0, 4))).expect("utf8 boundary"),
+            "Пр".as_bytes()
+        );
+        assert!(slice_utf8_bytes("hi", Some((0, 10))).is_err());
+        assert!(slice_utf8_bytes("hi", Some((2, 1))).is_err());
+        assert!(slice_utf8_bytes("Привет", Some((0, 1))).is_err());
+        assert!(slice_utf8_bytes("Привет", Some((1, 4))).is_err());
     }
 }
