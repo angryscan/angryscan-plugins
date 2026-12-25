@@ -4,10 +4,9 @@ use std::fmt;
 use std::time::Duration;
 
 use ads_connector_common::tls::TlsConfig;
-use ads_connector_common::uri::{sanitize_connection_string, sanitize_uri};
+use ads_connector_common::uri::{format_table_uri, parse_table_uri, sanitize_connection_string};
 use ads_plugin_sdk::{SdkError, SdkResult};
 use serde::{Deserialize, Serialize};
-use url::Url;
 use zeroize::Zeroizing;
 
 /// Default PostgreSQL TCP port.
@@ -260,53 +259,24 @@ impl PgConfig {
             PgDialectConfig::Redshift => "redshift",
             PgDialectConfig::Auto | PgDialectConfig::Postgres => "postgres",
         };
-        let host_part = format_host_for_uri(&self.host);
-        let base = format!("{uri_scheme}://{host_part}:{}", self.port);
-        if let Ok(mut parsed) = Url::parse(&base) {
-            if let Ok(mut segs) = parsed.path_segments_mut() {
-                segs.push(&self.database).push(schema).push(table);
-            }
-            return sanitize_uri(parsed.as_str()).into_owned();
-        }
-        let raw = format!("{base}/{}/{}/{}", self.database, schema, table);
-        sanitize_uri(&raw).into_owned()
+        format_table_uri(
+            uri_scheme,
+            &self.host,
+            Some(self.port),
+            &[&self.database, schema, table],
+        )
     }
 
     /// Parses a `postgres://`, `postgresql://`, or `redshift://` table URI into a [`PgTableKey`].
     pub fn parse_table_uri(&self, uri: &str) -> SdkResult<PgTableKey> {
-        let parsed = Url::parse(uri)
-            .map_err(|err| SdkError::invalid_argument(format!("invalid URI: {err}")))?;
-        let scheme = parsed.scheme();
-        if !matches!(scheme, "postgres" | "postgresql" | "redshift") {
-            return Err(SdkError::invalid_argument(format!(
-                "unsupported URI scheme '{scheme}' for postgres connector"
-            )));
-        }
-        let segments: Vec<String> = parsed
-            .path_segments()
-            .map(|iter| {
-                iter.filter(|s| !s.is_empty())
-                    .map(percent_decode_segment)
-                    .collect::<SdkResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        if segments.len() != 3 {
-            return Err(SdkError::invalid_argument(
-                "postgres URI must have exact path /<database>/<schema>/<table>",
-            ));
-        }
-        let db = &segments[0];
-        if db != &self.database {
-            return Err(SdkError::invalid_argument(format!(
-                "URI database '{db}' does not match configured database '{}'",
-                self.database
-            )));
-        }
-        Ok(PgTableKey {
-            schema: segments[1].clone(),
-            table: segments[2].clone(),
-        })
+        let [_, schema, table] = parse_table_uri(
+            uri,
+            "postgres",
+            &["postgres", "postgresql", "redshift"],
+            "/<database>/<schema>/<table>",
+            Some(&self.database),
+        )?;
+        Ok(PgTableKey { schema, table })
     }
 
     /// Redacts secrets and connection-string passwords from an error message.
@@ -321,43 +291,6 @@ impl PgConfig {
         }
         sanitized
     }
-}
-
-fn format_host_for_uri(host: &str) -> String {
-    if host.contains(':') && !host.starts_with('[') && !host.ends_with(']') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    }
-}
-
-fn percent_decode_segment(raw: &str) -> SdkResult<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
-                return Err(SdkError::invalid_argument(
-                    "invalid percent-encoding in URI",
-                ));
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| SdkError::invalid_argument("invalid percent-encoding in URI"))?;
-            let byte = u8::from_str_radix(hex, 16)
-                .map_err(|_| SdkError::invalid_argument("invalid percent-encoding in URI"))?;
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out)
-        .map_err(|_| SdkError::invalid_argument("URI path segment is not valid UTF-8"))
 }
 
 #[cfg(test)]

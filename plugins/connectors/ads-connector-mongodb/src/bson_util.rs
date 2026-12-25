@@ -1,9 +1,8 @@
 //! BSON dot-path flattening, Extended JSON `_id` cursor codec, projection builder, and Reveal locator parsing.
 
-use ads_connector_common::row_locator::{TypedKeyValue, decode_row_locator};
+use ads_connector_common::row_locator::TypedKeyValue;
 use ads_connector_common::uri::{decode_cursor, encode_cursor};
 use ads_plugin_sdk::{SdkError, SdkResult};
-use ads_types::LocatorSegment;
 use mongodb::bson::{Bson, Document, doc};
 use serde::{Deserialize, Serialize};
 
@@ -186,89 +185,31 @@ pub struct RevealTarget {
 
 /// Parses `segments_json` (`Vec<LocatorSegment>`) into a [`RevealTarget`].
 pub fn parse_reveal_segments(segments_json: &[u8]) -> SdkResult<RevealTarget> {
-    let segments: Vec<LocatorSegment> = serde_json::from_slice(segments_json).map_err(|err| {
-        SdkError::invalid_argument(format!("invalid locator segments JSON: {err}"))
-    })?;
-
-    let mut target: Option<RevealTarget> = None;
-    let mut trailing_span: Option<(u64, u64)> = None;
-
-    for seg in segments {
-        match seg {
-            LocatorSegment::DbRecord {
-                schema,
-                table,
-                row_locator,
-                column,
-                byte_range,
-            } => {
-                let database = schema.ok_or_else(|| {
-                    SdkError::invalid_argument(
-                        "MongoDB DbRecord locator must include database in schema field",
-                    )
-                })?;
-                let keys = decode_row_locator(&row_locator)?;
-                let (_, id_val) = keys.into_iter().find(|(k, _)| k == "_id").ok_or_else(|| {
-                    SdkError::invalid_argument("MongoDB row_locator must contain '_id'")
-                })?;
-                let document_id = match id_val {
-                    TypedKeyValue::ExtendedJson(raw) => extjson_to_bson_id(&raw)?,
-                    TypedKeyValue::String(s) => Bson::String(s),
-                    TypedKeyValue::Int(i) => Bson::Int64(i),
-                    _ => {
-                        return Err(SdkError::invalid_argument(
-                            "unsupported MongoDB _id key representation in row_locator",
-                        ));
-                    }
-                };
-                target = Some(RevealTarget {
-                    database,
-                    collection: table,
-                    field_path: column,
-                    document_id,
-                    byte_range,
-                });
-            }
-            LocatorSegment::Utf8Span { start, end } => {
-                trailing_span = Some((start, end));
-            }
-            _ => {}
+    let raw =
+        ads_connector_common::row_locator::parse_reveal_segments(segments_json, Some("MongoDB"))?;
+    let database = raw.schema.unwrap_or_default();
+    let (_, id_val) = raw
+        .keys
+        .into_iter()
+        .find(|(k, _)| k == "_id")
+        .ok_or_else(|| SdkError::invalid_argument("MongoDB row_locator must contain '_id'"))?;
+    let document_id = match id_val {
+        TypedKeyValue::ExtendedJson(raw) => extjson_to_bson_id(&raw)?,
+        TypedKeyValue::String(s) => Bson::String(s),
+        TypedKeyValue::Int(i) => Bson::Int64(i),
+        _ => {
+            return Err(SdkError::invalid_argument(
+                "unsupported MongoDB _id key representation in row_locator",
+            ));
         }
-    }
-
-    let mut resolved = target.ok_or_else(|| {
-        SdkError::invalid_argument("locator segments must contain a DbRecord segment")
-    })?;
-    if resolved.byte_range.is_none() {
-        resolved.byte_range = trailing_span;
-    }
-    Ok(resolved)
-}
-
-/// Applies an optional `[start, end)` byte range to a UTF-8 field value.
-pub fn slice_utf8_bytes(value: &str, byte_range: Option<(u64, u64)>) -> SdkResult<&[u8]> {
-    let bytes = value.as_bytes();
-    match byte_range {
-        None => Ok(bytes),
-        Some((start, end)) => {
-            let start_usize = usize::try_from(start)
-                .map_err(|_| SdkError::invalid_argument("byte_range start overflows usize"))?;
-            let end_usize = usize::try_from(end)
-                .map_err(|_| SdkError::invalid_argument("byte_range end overflows usize"))?;
-            if start_usize > end_usize || end_usize > bytes.len() {
-                return Err(SdkError::invalid_argument(format!(
-                    "byte_range [{start}, {end}) out of bounds for {} bytes",
-                    bytes.len()
-                )));
-            }
-            if !value.is_char_boundary(start_usize) || !value.is_char_boundary(end_usize) {
-                return Err(SdkError::invalid_argument(format!(
-                    "byte_range [{start}, {end}) does not fall on UTF-8 character boundaries"
-                )));
-            }
-            Ok(&bytes[start_usize..end_usize])
-        }
-    }
+    };
+    Ok(RevealTarget {
+        database,
+        collection: raw.table,
+        field_path: raw.column,
+        document_id,
+        byte_range: raw.byte_range,
+    })
 }
 
 #[cfg(test)]

@@ -7,16 +7,16 @@ pub mod sql_gen;
 use std::fmt;
 use std::sync::Arc;
 
-use ads_connector_common::fast_scan::FastScanLimiter;
-use ads_connector_common::filter::PathGlobFilter;
-use ads_connector_common::row_locator::{TypedKeyValue, encode_row_locator};
+use ads_connector_common::fast_scan::{FastScanLimiter, build_record_row, effective_batch_limit};
+use ads_connector_common::filter::compile_glob_filter;
+use ads_connector_common::row_locator::{TypedKeyValue, encode_row_locator, parse_reveal_segments};
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
 use ads_plugin::native_abi::ADS_READ_PLAN_FAST_SCAN;
 use ads_plugin_sdk::traits::{
     ConnectorCapabilities, ConnectorDiscoverContext, ConnectorObjectMeta, ConnectorOpenMode,
     ConnectorOpenOptions, ConnectorPlugin, ConnectorRowBatchV2, ConnectorWriteReader,
     ConnectorWriteRequest, ConnectorWriteResult, DiscoverCallbacks, DiscoveredObject, MutableSlice,
-    NativePlugin, OwnedLocatorSegment, OwnedRecordField, OwnedRecordRow,
+    NativePlugin, OwnedRecordRow,
 };
 use ads_plugin_sdk::{
     ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
@@ -28,9 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{ClickHouseClient, ColumnInfo, DiscoveredTable};
 use crate::config::{ClickHouseConfig, ClickHouseTableKey};
-use crate::sql_gen::{
-    CH_CURSOR_VERSION, ChCursor, build_reveal_query, build_select_query, parse_reveal_segments,
-};
+use crate::sql_gen::{CH_CURSOR_VERSION, ChCursor, build_reveal_query, build_select_query};
 
 /// Native `ClickHouse` tabular connector plugin.
 pub struct ClickHouseConnector {
@@ -266,8 +264,9 @@ impl ConnectorPlugin for ClickHouseConnector {
 
 impl ClickHouseConnector {
     fn reveal_bytes(&self, segments_json: &[u8]) -> SdkResult<Vec<u8>> {
-        let target = parse_reveal_segments(segments_json)?;
-        let configured_keys = self.config.reveal_keys_for(&target.database, &target.table);
+        let target = parse_reveal_segments(segments_json, Some("ClickHouse"))?;
+        let database = target.schema.as_deref().unwrap_or_default();
+        let configured_keys = self.config.reveal_keys_for(database, &target.table);
         if configured_keys.is_empty() {
             return Err(SdkError::unsupported(
                 "clickhouse reveal requires reveal_key_columns or cursor_key_columns",
@@ -281,12 +280,7 @@ impl ClickHouseConnector {
             )));
         }
 
-        let sql = build_reveal_query(
-            &target.database,
-            &target.table,
-            &target.column,
-            &target.keys,
-        )?;
+        let sql = build_reveal_query(database, &target.table, &target.column, &target.keys)?;
         let client = self.client.clone();
         let rows = self
             .runtime
@@ -319,21 +313,12 @@ impl ClickHouseConnector {
         exclude_globs_json: Option<&str>,
         is_cancelled: C,
     ) -> SdkResult<Vec<DiscoveredTable>> {
-        let mut includes = self.config.include_tables.clone();
-        let mut excludes = self.config.exclude_tables.clone();
-        if let Some(raw) = include_globs_json {
-            let extra: Vec<String> = serde_json::from_str(raw).map_err(|err| {
-                SdkError::invalid_argument(format!("invalid include_globs_json: {err}"))
-            })?;
-            includes.extend(extra);
-        }
-        if let Some(raw) = exclude_globs_json {
-            let extra: Vec<String> = serde_json::from_str(raw).map_err(|err| {
-                SdkError::invalid_argument(format!("invalid exclude_globs_json: {err}"))
-            })?;
-            excludes.extend(extra);
-        }
-        let filter = PathGlobFilter::compile(&includes, &excludes)?;
+        let filter = compile_glob_filter(
+            &self.config.include_tables,
+            &self.config.exclude_tables,
+            include_globs_json,
+            exclude_globs_json,
+        )?;
         let client = self.client.clone();
         let tables = self
             .runtime
@@ -533,7 +518,7 @@ impl ClickHouseConnector {
             )?;
 
             let Some(record_row) = build_record_row(
-                &handle.database,
+                Some(&handle.database),
                 &handle.table,
                 &col_names,
                 raw_row,
@@ -603,7 +588,7 @@ impl ClickHouseConnector {
                         &handle.reveal_indices,
                     )?;
                     let Some(record_row) = build_record_row(
-                        &handle.database,
+                        Some(&handle.database),
                         &handle.table,
                         &col_names,
                         raw_row,
@@ -679,59 +664,6 @@ fn build_optional_row_locator(
     let vals = extract_key_values(raw_row, columns, reveal_names, reveal_indices)?;
     let pairs: Vec<(String, TypedKeyValue)> = reveal_names.iter().cloned().zip(vals).collect();
     Ok(Some(encode_row_locator(&pairs)?))
-}
-
-fn effective_batch_limit(batch_size: usize, limiter: &FastScanLimiter) -> u64 {
-    let base = u64::try_from(batch_size).unwrap_or(500);
-    match limiter.max_rows {
-        Some(max_rows) => base.min(max_rows.saturating_sub(limiter.rows)),
-        None => base,
-    }
-}
-
-fn build_record_row(
-    database: &str,
-    table: &str,
-    col_names: &[String],
-    values: Vec<Option<String>>,
-    row_locator: Option<&str>,
-    limiter: &mut FastScanLimiter,
-) -> Option<OwnedRecordRow> {
-    let estimated_bytes: u64 = values
-        .iter()
-        .filter_map(|v| {
-            v.as_ref()
-                .map(|s| u64::try_from(s.len()).unwrap_or(u64::MAX))
-        })
-        .fold(0_u64, u64::saturating_add);
-
-    if !limiter.allow_row(estimated_bytes) {
-        return None;
-    }
-
-    let mut fields = Vec::with_capacity(col_names.len());
-    for (col_name, maybe_val) in col_names.iter().zip(values) {
-        let Some(value) = maybe_val else {
-            continue;
-        };
-        let locator_segments = match row_locator {
-            Some(loc) => vec![OwnedLocatorSegment::DbRecord {
-                schema: Some(database.to_owned()),
-                table: table.to_owned(),
-                row_locator: loc.to_owned(),
-                column: col_name.clone(),
-                byte_range: None,
-            }],
-            None => Vec::new(),
-        };
-        fields.push(OwnedRecordField {
-            name: col_name.clone(),
-            value,
-            locator_segments,
-        });
-    }
-
-    Some(OwnedRecordRow { fields })
 }
 
 ads_plugin_sdk::export_native_plugin!(

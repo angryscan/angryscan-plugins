@@ -3,10 +3,11 @@
 use std::fmt;
 use std::time::Duration;
 
-use ads_connector_common::uri::{sanitize_connection_string, sanitize_uri};
+use ads_connector_common::uri::{
+    format_table_uri, parse_table_uri, percent_decode_segment, sanitize_connection_string,
+};
 use ads_plugin_sdk::{SdkError, SdkResult};
 use serde::{Deserialize, Serialize};
-use url::Url;
 use zeroize::Zeroizing;
 
 /// Default row/document batch size.
@@ -217,44 +218,26 @@ impl MongoConfig {
     /// Builds a sanitized, credential-free canonical URI for a collection.
     #[must_use]
     pub fn format_collection_uri(&self, database: &str, collection: &str) -> String {
-        let base = format!("{}://{}", self.uri_scheme, self.sanitized_authority);
-        if let Ok(mut parsed) = Url::parse(&base) {
-            if let Ok(mut segs) = parsed.path_segments_mut() {
-                segs.push(database).push(collection);
-            }
-            return sanitize_uri(parsed.as_str()).into_owned();
-        }
-        let raw = format!("{base}/{database}/{collection}");
-        sanitize_uri(&raw).into_owned()
+        format_table_uri(
+            &self.uri_scheme,
+            &self.sanitized_authority,
+            None,
+            &[database, collection],
+        )
     }
 
     /// Parses a `mongodb://` or `mongodb+srv://` collection URI into a [`MongoCollectionKey`].
     pub fn parse_collection_uri(&self, uri: &str) -> SdkResult<MongoCollectionKey> {
-        let parsed = Url::parse(uri)
-            .map_err(|err| SdkError::invalid_argument(format!("invalid URI: {err}")))?;
-        let scheme = parsed.scheme();
-        if !matches!(scheme, "mongodb" | "mongodb+srv") {
-            return Err(SdkError::invalid_argument(format!(
-                "unsupported URI scheme '{scheme}' for mongodb connector"
-            )));
-        }
-        let segments: Vec<String> = parsed
-            .path_segments()
-            .map(|iter| {
-                iter.filter(|s| !s.is_empty())
-                    .map(percent_decode_segment)
-                    .collect::<SdkResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        if segments.len() != 2 {
-            return Err(SdkError::invalid_argument(
-                "mongodb URI must have exact path /<database>/<collection>",
-            ));
-        }
+        let [database, collection] = parse_table_uri(
+            uri,
+            "mongodb",
+            &["mongodb", "mongodb+srv"],
+            "/<database>/<collection>",
+            None,
+        )?;
         Ok(MongoCollectionKey {
-            database: segments[0].clone(),
-            collection: segments[1].clone(),
+            database,
+            collection,
         })
     }
 
@@ -317,35 +300,6 @@ fn parse_and_sanitize_base_uri(uri: &str) -> SdkResult<(String, String, Vec<Zero
     // For multi-host seed lists, take the first host for canonical single-authority URI.
     let first_host = authority.split(',').next().unwrap_or(authority).trim();
     Ok((scheme.to_owned(), first_host.to_owned(), extracted_pws))
-}
-
-fn percent_decode_segment(raw: &str) -> SdkResult<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
-                return Err(SdkError::invalid_argument(
-                    "invalid percent-encoding in URI",
-                ));
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| SdkError::invalid_argument("invalid percent-encoding in URI"))?;
-            let byte = u8::from_str_radix(hex, 16)
-                .map_err(|_| SdkError::invalid_argument("invalid percent-encoding in URI"))?;
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out)
-        .map_err(|_| SdkError::invalid_argument("URI path segment is not valid UTF-8"))
 }
 
 #[cfg(test)]

@@ -4,10 +4,9 @@ use std::fmt;
 use std::time::Duration;
 
 use ads_connector_common::tls::TlsConfig;
-use ads_connector_common::uri::{sanitize_connection_string, sanitize_uri};
+use ads_connector_common::uri::{format_table_uri, parse_table_uri, sanitize_connection_string};
 use ads_plugin_sdk::{SdkError, SdkResult};
 use serde::{Deserialize, Serialize};
-use url::Url;
 use zeroize::Zeroizing;
 
 /// Default MySQL/MariaDB TCP port.
@@ -229,52 +228,24 @@ impl MySqlConfig {
     /// Builds a sanitized, credential-free canonical URI for a table.
     #[must_use]
     pub fn format_table_uri(&self, table: &str) -> String {
-        let host_part = format_host_for_uri(&self.host);
-        let base = format!("mysql://{host_part}:{}", self.port);
-        if let Ok(mut parsed) = Url::parse(&base) {
-            if let Ok(mut segs) = parsed.path_segments_mut() {
-                segs.push(&self.database).push(table);
-            }
-            return sanitize_uri(parsed.as_str()).into_owned();
-        }
-        let raw = format!("{base}/{}/{}", self.database, table);
-        sanitize_uri(&raw).into_owned()
+        format_table_uri(
+            "mysql",
+            &self.host,
+            Some(self.port),
+            &[&self.database, table],
+        )
     }
 
     /// Parses a `mysql://` or `mariadb://` table URI into a [`MySqlTableKey`].
     pub fn parse_table_uri(&self, uri: &str) -> SdkResult<MySqlTableKey> {
-        let parsed = Url::parse(uri)
-            .map_err(|err| SdkError::invalid_argument(format!("invalid URI: {err}")))?;
-        let scheme = parsed.scheme();
-        if !matches!(scheme, "mysql" | "mariadb") {
-            return Err(SdkError::invalid_argument(format!(
-                "unsupported URI scheme '{scheme}' for mysql connector"
-            )));
-        }
-        let segments: Vec<String> = parsed
-            .path_segments()
-            .map(|iter| {
-                iter.filter(|s| !s.is_empty())
-                    .map(percent_decode_segment)
-                    .collect::<SdkResult<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        if segments.len() != 2 {
-            return Err(SdkError::invalid_argument(
-                "mysql URI must have exact path /<database>/<table>",
-            ));
-        }
-        let db = &segments[0];
-        if db != &self.database {
-            return Err(SdkError::invalid_argument(format!(
-                "URI database '{db}' does not match configured database '{}'",
-                self.database
-            )));
-        }
-        Ok(MySqlTableKey {
-            table: segments[1].clone(),
-        })
+        let [_, table] = parse_table_uri(
+            uri,
+            "mysql",
+            &["mysql", "mariadb"],
+            "/<database>/<table>",
+            Some(&self.database),
+        )?;
+        Ok(MySqlTableKey { table })
     }
 
     /// Redacts secrets and connection-string passwords from an error message.
@@ -289,43 +260,6 @@ impl MySqlConfig {
         }
         sanitized
     }
-}
-
-fn format_host_for_uri(host: &str) -> String {
-    if host.contains(':') && !host.starts_with('[') && !host.ends_with(']') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    }
-}
-
-fn percent_decode_segment(raw: &str) -> SdkResult<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
-                return Err(SdkError::invalid_argument(
-                    "invalid percent-encoding in URI",
-                ));
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| SdkError::invalid_argument("invalid percent-encoding in URI"))?;
-            let byte = u8::from_str_radix(hex, 16)
-                .map_err(|_| SdkError::invalid_argument("invalid percent-encoding in URI"))?;
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out)
-        .map_err(|_| SdkError::invalid_argument("URI path segment is not valid UTF-8"))
 }
 
 #[cfg(test)]

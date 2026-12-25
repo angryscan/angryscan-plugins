@@ -2,11 +2,10 @@
 
 use std::fmt::Write as _;
 
-use ads_connector_common::row_locator::{TypedKeyValue, decode_row_locator};
+use ads_connector_common::row_locator::TypedKeyValue;
 use ads_connector_common::sql::{SqlDialect, limit_clause, quote_ident, quote_table};
 use ads_connector_common::uri::{decode_cursor, encode_cursor};
 use ads_plugin_sdk::{SdkError, SdkResult};
-use ads_types::LocatorSegment;
 use serde::{Deserialize, Serialize};
 
 /// Current wire version of [`MySqlCursor`].
@@ -292,90 +291,12 @@ pub fn build_reveal_query(
     ))
 }
 
-/// Parsed Reveal target extracted from `segments_json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RevealTarget {
-    /// Table name.
-    pub table: String,
-    /// Column name.
-    pub column: String,
-    /// Decoded key pairs for the `WHERE` predicate.
-    pub keys: Vec<(String, TypedKeyValue)>,
-    /// Optional UTF-8 byte range slice within the cell value.
-    pub byte_range: Option<(u64, u64)>,
-}
-
-/// Parses `segments_json` (`Vec<LocatorSegment>`) into a [`RevealTarget`].
-pub fn parse_reveal_segments(segments_json: &[u8]) -> SdkResult<RevealTarget> {
-    let segments: Vec<LocatorSegment> = serde_json::from_slice(segments_json).map_err(|err| {
-        SdkError::invalid_argument(format!("invalid locator segments JSON: {err}"))
-    })?;
-
-    let mut target: Option<RevealTarget> = None;
-    let mut trailing_span: Option<(u64, u64)> = None;
-
-    for seg in segments {
-        match seg {
-            LocatorSegment::DbRecord {
-                table,
-                row_locator,
-                column,
-                byte_range,
-                ..
-            } => {
-                let keys = decode_row_locator(&row_locator)?;
-                target = Some(RevealTarget {
-                    table,
-                    column,
-                    keys,
-                    byte_range,
-                });
-            }
-            LocatorSegment::Utf8Span { start, end } => {
-                trailing_span = Some((start, end));
-            }
-            _ => {}
-        }
-    }
-
-    let mut resolved = target.ok_or_else(|| {
-        SdkError::invalid_argument("locator segments must contain a DbRecord segment")
-    })?;
-    if resolved.byte_range.is_none() {
-        resolved.byte_range = trailing_span;
-    }
-    Ok(resolved)
-}
-
-/// Applies an optional `[start, end)` byte range to a UTF-8 cell value.
-pub fn slice_utf8_bytes(value: &str, byte_range: Option<(u64, u64)>) -> SdkResult<&[u8]> {
-    let bytes = value.as_bytes();
-    match byte_range {
-        None => Ok(bytes),
-        Some((start, end)) => {
-            let start_usize = usize::try_from(start)
-                .map_err(|_| SdkError::invalid_argument("byte_range start overflows usize"))?;
-            let end_usize = usize::try_from(end)
-                .map_err(|_| SdkError::invalid_argument("byte_range end overflows usize"))?;
-            if start_usize > end_usize || end_usize > bytes.len() {
-                return Err(SdkError::invalid_argument(format!(
-                    "byte_range [{start}, {end}) out of bounds for {} bytes",
-                    bytes.len()
-                )));
-            }
-            if !value.is_char_boundary(start_usize) || !value.is_char_boundary(end_usize) {
-                return Err(SdkError::invalid_argument(format!(
-                    "byte_range [{start}, {end}) does not fall on UTF-8 character boundaries"
-                )));
-            }
-            Ok(&bytes[start_usize..end_usize])
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use ads_connector_common::row_locator::encode_row_locator;
+    use ads_connector_common::row_locator::{
+        encode_row_locator, parse_reveal_segments, slice_utf8_bytes,
+    };
+    use ads_types::LocatorSegment;
 
     use super::*;
 
@@ -533,7 +454,7 @@ mod tests {
             LocatorSegment::Utf8Span { start: 1, end: 4 },
         ];
         let json = serde_json::to_vec(&segments).expect("json");
-        let target = parse_reveal_segments(&json).expect("parse");
+        let target = parse_reveal_segments(&json, None).expect("parse");
         assert_eq!(target.table, "customers");
         assert_eq!(target.byte_range, Some((1, 4)));
         assert_eq!(

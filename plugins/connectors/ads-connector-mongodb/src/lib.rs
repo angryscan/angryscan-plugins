@@ -7,8 +7,8 @@ pub mod config;
 use std::fmt;
 use std::sync::Arc;
 
-use ads_connector_common::fast_scan::FastScanLimiter;
-use ads_connector_common::filter::PathGlobFilter;
+use ads_connector_common::fast_scan::{FastScanLimiter, effective_batch_limit};
+use ads_connector_common::filter::{PathGlobFilter, compile_glob_filter};
 use ads_connector_common::row_locator::{TypedKeyValue, encode_row_locator};
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
 use ads_plugin::native_abi::ADS_READ_PLAN_FAST_SCAN;
@@ -133,21 +133,12 @@ impl ConnectorPlugin for MongoConnector {
         ctx: &ConnectorDiscoverContext<'_>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
-        let mut includes = self.config.include_collections.clone();
-        let mut excludes = self.config.exclude_collections.clone();
-        if let Some(raw) = ctx.include_globs_json {
-            let extra: Vec<String> = serde_json::from_str(raw).map_err(|err| {
-                SdkError::invalid_argument(format!("invalid include_globs_json: {err}"))
-            })?;
-            includes.extend(extra);
-        }
-        if let Some(raw) = ctx.exclude_globs_json {
-            let extra: Vec<String> = serde_json::from_str(raw).map_err(|err| {
-                SdkError::invalid_argument(format!("invalid exclude_globs_json: {err}"))
-            })?;
-            excludes.extend(extra);
-        }
-        let filter = PathGlobFilter::compile(&includes, &excludes)?;
+        let filter = compile_glob_filter(
+            &self.config.include_collections,
+            &self.config.exclude_collections,
+            ctx.include_globs_json,
+            ctx.exclude_globs_json,
+        )?;
         self.discover_with_filter(&filter, callbacks)
     }
 
@@ -463,14 +454,6 @@ fn extract_reveal_value(doc: Option<&Document>, field_path: &str) -> SdkResult<S
         return Err(SdkError::not_found("target document not found for locator"));
     };
     Ok(extract_flattened_field(doc, field_path).unwrap_or_default())
-}
-
-fn effective_batch_limit(batch_size: usize, limiter: &FastScanLimiter) -> u64 {
-    let base = u64::try_from(batch_size).unwrap_or(500);
-    match limiter.max_rows {
-        Some(max_rows) => base.min(max_rows.saturating_sub(limiter.rows)),
-        None => base,
-    }
 }
 
 fn build_record_row(
