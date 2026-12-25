@@ -4,7 +4,9 @@ use std::fmt;
 use std::time::Duration;
 
 use ads_connector_common::tls::TlsConfig;
-use ads_connector_common::uri::{sanitize_connection_string, sanitize_uri};
+use ads_connector_common::uri::{
+    format_host_for_uri, percent_decode_segment, sanitize_connection_string, sanitize_uri,
+};
 use ads_plugin_sdk::{SdkError, SdkResult};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -241,8 +243,8 @@ impl WebDavConfig {
         if !self.is_same_origin(&resolved) {
             return None;
         }
-        let decoded_path = percent_decode_path(resolved.path()).ok()?;
-        let decoded_base = percent_decode_path(&self.base_path).ok()?;
+        let decoded_path = percent_decode_segment(resolved.path()).ok()?;
+        let decoded_base = percent_decode_segment(&self.base_path).ok()?;
         let trimmed_path = decoded_path.trim_end_matches('/');
         let trimmed_base = decoded_base.trim_end_matches('/');
 
@@ -283,11 +285,7 @@ impl WebDavConfig {
             "webdav"
         };
         let host = self.base_url.host_str().unwrap_or("localhost");
-        let host_part = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]")
-        } else {
-            host.to_owned()
-        };
+        let host_part = format_host_for_uri(host);
         let port_part = self
             .base_url
             .port()
@@ -351,8 +349,8 @@ impl WebDavConfig {
             ));
         }
 
-        let decoded_path = percent_decode_path(parsed.path())?;
-        let decoded_base = percent_decode_path(&self.base_path)?;
+        let decoded_path = percent_decode_segment(parsed.path())?;
+        let decoded_base = percent_decode_segment(&self.base_path)?;
         let trimmed_path = decoded_path.trim_end_matches('/');
         let trimmed_base = decoded_base.trim_end_matches('/');
 
@@ -448,34 +446,6 @@ const fn hex_upper(nibble: u8) -> char {
         10..=15 => (b'A' + (nibble - 10)) as char,
         _ => '0',
     }
-}
-
-fn percent_decode_path(raw: &str) -> SdkResult<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
-                return Err(SdkError::invalid_argument(
-                    "invalid percent-encoding in WebDAV path",
-                ));
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| SdkError::invalid_argument("invalid percent-encoding"))?;
-            let byte = u8::from_str_radix(hex, 16)
-                .map_err(|_| SdkError::invalid_argument("invalid percent-encoding"))?;
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| SdkError::invalid_argument("WebDAV path is not valid UTF-8"))
 }
 
 #[cfg(test)]

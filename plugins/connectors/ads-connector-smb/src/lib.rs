@@ -9,8 +9,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ads_connector_common::filter::PathGlobFilter;
+use ads_connector_common::filter::compile_glob_filter;
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
+use ads_connector_common::uri::{extract_extension, extract_file_name};
 use ads_plugin_sdk::traits::{
     ConnectorCapabilities, ConnectorDiscoverContext, ConnectorObjectMeta, ConnectorOpenMode,
     ConnectorOpenOptions, ConnectorPlugin, ConnectorWriteReader, ConnectorWriteRequest,
@@ -301,7 +302,12 @@ impl SmbConnector {
         exclude_globs_json: Option<&str>,
         sink: &mut S,
     ) -> SdkResult<()> {
-        let filter = self.compile_glob_filter(include_globs_json, exclude_globs_json)?;
+        let filter = compile_glob_filter(
+            &self.config.include_globs,
+            &self.config.exclude_globs,
+            include_globs_json,
+            exclude_globs_json,
+        )?;
         let max_size = effective_max_size(self.config.max_file_size_bytes, ctx_max_file_size);
 
         let mut visited_dirs: HashSet<String> = HashSet::new();
@@ -386,28 +392,6 @@ impl SmbConnector {
         }
 
         Ok(())
-    }
-
-    fn compile_glob_filter(
-        &self,
-        include_globs_json: Option<&str>,
-        exclude_globs_json: Option<&str>,
-    ) -> SdkResult<PathGlobFilter> {
-        let mut includes = self.config.include_globs.clone();
-        let mut excludes = self.config.exclude_globs.clone();
-        if let Some(raw) = include_globs_json {
-            let extra: Vec<String> = serde_json::from_str(raw).map_err(|err| {
-                SdkError::invalid_argument(format!("invalid include_globs_json: {err}"))
-            })?;
-            includes.extend(extra);
-        }
-        if let Some(raw) = exclude_globs_json {
-            let extra: Vec<String> = serde_json::from_str(raw).map_err(|err| {
-                SdkError::invalid_argument(format!("invalid exclude_globs_json: {err}"))
-            })?;
-            excludes.extend(extra);
-        }
-        PathGlobFilter::compile(&includes, &excludes)
     }
 
     fn open_smb_handle(
@@ -730,20 +714,6 @@ const fn effective_max_size(cfg_max: u64, ctx_max: u64) -> u64 {
             }
         }
     }
-}
-
-fn extract_file_name(rel_path: &str) -> Option<&str> {
-    let trimmed = rel_path.trim_end_matches('/');
-    let name = trimmed.rsplit('/').next()?;
-    (!name.is_empty()).then_some(name)
-}
-
-fn extract_extension(file_name: &str) -> Option<String> {
-    let (_, ext) = file_name.rsplit_once('.')?;
-    if ext.is_empty() || ext.contains('/') {
-        return None;
-    }
-    Some(ext.to_ascii_lowercase())
 }
 
 ads_plugin_sdk::export_native_plugin!(

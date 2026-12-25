@@ -3,7 +3,9 @@
 use std::fmt;
 use std::time::Duration;
 
-use ads_connector_common::uri::{sanitize_connection_string, sanitize_uri};
+use ads_connector_common::uri::{
+    format_host_for_uri, percent_decode_segment, sanitize_connection_string, sanitize_uri,
+};
 use ads_plugin_sdk::{SdkError, SdkResult};
 use serde::Deserialize;
 use url::Url;
@@ -214,11 +216,7 @@ impl SmbConfig {
     /// Formats a canonical, credential-free `smb://host[:port]/share/<rel_path>` URI.
     #[must_use]
     pub fn format_object_uri(&self, rel_path: &str) -> String {
-        let host_part = if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
+        let host_part = format_host_for_uri(&self.host);
         let port_part = if self.port == DEFAULT_SMB_PORT {
             String::new()
         } else {
@@ -274,7 +272,7 @@ impl SmbConfig {
             ));
         }
 
-        let decoded_path = percent_decode_path(parsed.path())?;
+        let decoded_path = percent_decode_segment(parsed.path())?;
         let trimmed = decoded_path.trim_start_matches('/');
         let (uri_share, rel_raw) = trimmed.split_once('/').ok_or_else(|| {
             SdkError::invalid_argument("SMB URI must include /<share>/<rel_path>")
@@ -387,35 +385,6 @@ const fn hex_upper(nibble: u8) -> char {
         10..=15 => (b'A' + (nibble - 10)) as char,
         _ => '0',
     }
-}
-
-fn percent_decode_path(raw: &str) -> SdkResult<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
-                return Err(SdkError::invalid_argument(
-                    "invalid percent-encoding in SMB URI path",
-                ));
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| SdkError::invalid_argument("invalid percent-encoding"))?;
-            let byte = u8::from_str_radix(hex, 16)
-                .map_err(|_| SdkError::invalid_argument("invalid percent-encoding"))?;
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out)
-        .map_err(|_| SdkError::invalid_argument("SMB URI path is not valid UTF-8"))
 }
 
 #[cfg(test)]
