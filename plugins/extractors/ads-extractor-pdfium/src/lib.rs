@@ -9,6 +9,9 @@
 
 use std::fmt;
 use std::fs;
+use std::hint::black_box;
+use std::mem;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +44,7 @@ const TEXT_CANCEL_CHECK_INTERVAL: usize = 4_096;
 const MAX_OBJECTS_INSPECTED_PER_PAGE: usize = 8_192;
 const OBJECT_CANCEL_CHECK_INTERVAL: usize = 1_024;
 const MIN_REVEAL_TEXT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PREFLIGHT_TEXT_CACHE_BYTES: u64 = DEFAULT_MAX_PDF_BYTES;
 
 type CachedPdfiumEntry = (PathBuf, Arc<Mutex<Pdfium>>);
 
@@ -185,117 +189,7 @@ impl ExtractorPlugin for PdfiumExtractor {
         ctx: &ExtractContext<'_>,
         sink: &mut ExtractorSink<'_>,
     ) -> SdkResult<ExtractOutcome> {
-        if sink.is_cancelled() {
-            return Err(SdkError::io("extraction cancelled"));
-        }
-
-        let max_pdf_bytes = effective_pdf_byte_limit(self.config.max_pdf_bytes, ctx);
-        let pdf_bytes = read_source_bounded(source, max_pdf_bytes, || sink.is_cancelled())?;
-
-        let pdfium = self
-            .pdfium
-            .lock()
-            .map_err(|_| SdkError::io("pdfium mutex poisoned"))?;
-        let doc = match pdfium.load_pdf_from_byte_slice(&pdf_bytes, None) {
-            Ok(doc) => doc,
-            Err(err) if is_password_error(&err) => {
-                if self.config.password_skip {
-                    sink.skip(ADS_SKIP_REASON_ENCRYPTED)?;
-                    return Ok(ExtractOutcome::Skipped {
-                        reason_code: ADS_SKIP_REASON_ENCRYPTED,
-                    });
-                }
-                return Err(SdkError::io(format!(
-                    "encrypted PDF requires password: {err}"
-                )));
-            }
-            Err(err) => {
-                return Err(SdkError::io(format!(
-                    "failed to load PDF with PDFium: {err}"
-                )));
-            }
-        };
-
-        let total_pages = usize::try_from(doc.pages().len()).unwrap_or(0);
-        let effective_pages = total_pages.min(self.config.max_pages);
-        let selected_indices = select_page_indices(effective_pages, ctx.read_plan);
-        let estimated = selected_indices.len() < total_pages;
-
-        let total_pages_u64 = u64::try_from(total_pages).unwrap_or(u64::MAX);
-
-        let max_expanded = if ctx.limits.max_expanded_bytes == 0 {
-            u64::MAX
-        } else {
-            ctx.limits.max_expanded_bytes
-        };
-
-        if ctx.ocr_available
-            && let Some(detail) =
-                preflight_check_ocr_escalation(&doc, &selected_indices, max_expanded, sink)?
-        {
-            return escalate_scanned_image_only(sink, detail);
-        }
-
-        let mut cumulative_text_bytes = 0u64;
-        let mut emitted_any_text = false;
-        let mut emitted_initial_progress = false;
-        let mut image_probe = ImageProbe::NotFound;
-
-        for (step, &page_idx) in selected_indices.iter().enumerate() {
-            if sink.is_cancelled() {
-                return Err(SdkError::io("extraction cancelled"));
-            }
-
-            let page = load_page(&doc, page_idx)?;
-            let remaining_budget = max_expanded.saturating_sub(cumulative_text_bytes);
-            let page_text =
-                extract_page_text(&page, page_idx, remaining_budget, &|| sink.is_cancelled())?;
-            let page_bytes = u64::try_from(page_text.len()).unwrap_or(u64::MAX);
-            let done = u64::try_from(step + 1).unwrap_or(u64::MAX);
-
-            if has_meaningful_text(&page_text) {
-                cumulative_text_bytes = cumulative_text_bytes.saturating_add(page_bytes);
-                if cumulative_text_bytes > max_expanded {
-                    return Err(SdkError::resource_limit(
-                        "extracted PDF text exceeds AntiBombLimits::max_expanded_bytes",
-                    ));
-                }
-                if !emitted_initial_progress {
-                    sink.emit_progress(0, Some("pages"), 0, Some(total_pages_u64))?;
-                    emitted_initial_progress = true;
-                }
-                emitted_any_text = true;
-                let page_num_1_based = u32::try_from(page_idx + 1)
-                    .map_err(|_| SdkError::invalid_argument("PDF page number exceeds u32::MAX"))?;
-                sink.push_locator_v2(LocatorSegment::DocumentPage {
-                    page: page_num_1_based,
-                })?;
-                let emit_res = emit_page_text_chunks(sink, &page_text);
-                sink.pop_locator();
-                emit_res?;
-                sink.emit_progress(page_bytes, Some("pages"), done, Some(total_pages_u64))?;
-            } else if emitted_any_text {
-                sink.emit_progress(0, Some("pages"), done, Some(total_pages_u64))?;
-            } else if !ctx.ocr_available && image_probe == ImageProbe::NotFound {
-                image_probe = probe_page_for_images(&page, &|| sink.is_cancelled())?;
-            }
-        }
-
-        if !emitted_any_text {
-            return finish_textless_pdf_outcome(
-                sink,
-                image_probe,
-                selected_indices.len(),
-                total_pages_u64,
-                estimated,
-            );
-        }
-
-        Ok(ExtractOutcome::Completed {
-            estimated,
-            encoding: Some(String::from("utf-8")),
-            detected_format: Some(String::from("pdf")),
-        })
+        self.extract_with_preflight_cache_limit(source, ctx, sink, MAX_PREFLIGHT_TEXT_CACHE_BYTES)
     }
 
     fn resolve_locator_text(
@@ -339,10 +233,92 @@ impl ExtractorPlugin for PdfiumExtractor {
             return Ok(None);
         }
         Ok(Some(ResolvedLocatorText {
-            text,
+            text: text.into_inner(),
             format: Some(String::from("pdf")),
             ..ResolvedLocatorText::default()
         }))
+    }
+}
+
+impl PdfiumExtractor {
+    fn extract_with_preflight_cache_limit(
+        &self,
+        source: &mut ExtractorSource<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut ExtractorSink<'_>,
+        preflight_cache_byte_limit: u64,
+    ) -> SdkResult<ExtractOutcome> {
+        if sink.is_cancelled() {
+            return Err(SdkError::io("extraction cancelled"));
+        }
+
+        let max_pdf_bytes = effective_pdf_byte_limit(self.config.max_pdf_bytes, ctx);
+        let pdf_bytes = read_source_bounded(source, max_pdf_bytes, || sink.is_cancelled())?;
+
+        let pdfium = self
+            .pdfium
+            .lock()
+            .map_err(|_| SdkError::io("pdfium mutex poisoned"))?;
+        let doc = match pdfium.load_pdf_from_byte_slice(&pdf_bytes, None) {
+            Ok(doc) => doc,
+            Err(err) if is_password_error(&err) => {
+                if self.config.password_skip {
+                    sink.skip(ADS_SKIP_REASON_ENCRYPTED)?;
+                    return Ok(ExtractOutcome::Skipped {
+                        reason_code: ADS_SKIP_REASON_ENCRYPTED,
+                    });
+                }
+                return Err(SdkError::io(format!(
+                    "encrypted PDF requires password: {err}"
+                )));
+            }
+            Err(err) => {
+                return Err(SdkError::io(format!(
+                    "failed to load PDF with PDFium: {err}"
+                )));
+            }
+        };
+
+        let total_pages = usize::try_from(doc.pages().len()).unwrap_or(0);
+        let effective_pages = total_pages.min(self.config.max_pages);
+        let selected_indices = select_page_indices(effective_pages, ctx.read_plan);
+        let estimated = selected_indices.len() < total_pages;
+        let total_pages_u64 = u64::try_from(total_pages).unwrap_or(u64::MAX);
+        let max_expanded = if ctx.limits.max_expanded_bytes == 0 {
+            u64::MAX
+        } else {
+            ctx.limits.max_expanded_bytes
+        };
+
+        if ctx.ocr_available {
+            return match preflight_extract_for_ocr(
+                &doc,
+                &selected_indices,
+                max_expanded,
+                preflight_cache_byte_limit,
+                sink,
+            )? {
+                PreflightOutcome::Escalate(detail) => escalate_scanned_image_only(sink, detail),
+                PreflightOutcome::Ready(mut preflight_pages) => emit_preflight_pages(
+                    &doc,
+                    &selected_indices,
+                    &mut preflight_pages,
+                    total_pages_u64,
+                    max_expanded,
+                    estimated,
+                    sink,
+                ),
+            };
+        }
+
+        emit_streaming_pages(
+            &doc,
+            &selected_indices,
+            total_pages_u64,
+            max_expanded,
+            estimated,
+            sink,
+        )
     }
 }
 
@@ -473,6 +449,119 @@ enum ImageProbe {
     LimitExceeded,
 }
 
+#[derive(Default)]
+struct ZeroizingPageText(String);
+
+impl ZeroizingPageText {
+    fn with_capacity(capacity: usize) -> Self {
+        Self(String::with_capacity(capacity))
+    }
+
+    fn as_mut_string(&mut self) -> &mut String {
+        &mut self.0
+    }
+
+    fn into_inner(mut self) -> String {
+        mem::take(&mut self.0)
+    }
+}
+
+impl Deref for ZeroizingPageText {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingPageText {
+    fn drop(&mut self) {
+        if self.0.capacity() == 0 {
+            return;
+        }
+        let mut bytes = mem::take(&mut self.0).into_bytes();
+        zeroize_vec_to_capacity(&mut bytes);
+    }
+}
+
+fn zeroize_vec_to_capacity(bytes: &mut Vec<u8>) {
+    bytes.fill(0);
+    bytes.resize(bytes.capacity(), 0);
+    black_box(bytes.as_mut_slice());
+}
+
+enum PreflightPage {
+    Meaningful(ZeroizingPageText),
+    DeferredMeaningful,
+    EmptyNoImages,
+}
+
+enum PreflightOutcome {
+    Escalate(&'static str),
+    Ready(Vec<PreflightPage>),
+}
+
+struct PageEmitState {
+    cumulative_text_bytes: u64,
+    emitted_any_text: bool,
+    emitted_initial_progress: bool,
+}
+
+impl PageEmitState {
+    const fn new() -> Self {
+        Self {
+            cumulative_text_bytes: 0,
+            emitted_any_text: false,
+            emitted_initial_progress: false,
+        }
+    }
+
+    fn emit_meaningful_page(
+        &mut self,
+        sink: &mut ExtractorSink<'_>,
+        page_idx: usize,
+        done: u64,
+        total_pages_u64: u64,
+        max_expanded: u64,
+        page_text: &str,
+    ) -> SdkResult<()> {
+        let page_bytes = u64::try_from(page_text.len()).unwrap_or(u64::MAX);
+        self.cumulative_text_bytes = self.cumulative_text_bytes.saturating_add(page_bytes);
+        if self.cumulative_text_bytes > max_expanded {
+            return Err(SdkError::resource_limit(
+                "extracted PDF text exceeds AntiBombLimits::max_expanded_bytes",
+            ));
+        }
+        if !self.emitted_initial_progress {
+            sink.emit_progress(0, Some("pages"), 0, Some(total_pages_u64))?;
+            self.emitted_initial_progress = true;
+        }
+        self.emitted_any_text = true;
+        let page_num_1_based = u32::try_from(page_idx + 1)
+            .map_err(|_| SdkError::invalid_argument("PDF page number exceeds u32::MAX"))?;
+        sink.push_locator_v2(LocatorSegment::DocumentPage {
+            page: page_num_1_based,
+        })?;
+        let emit_res = emit_page_text_chunks(sink, page_text);
+        sink.pop_locator();
+        emit_res?;
+        sink.emit_progress(page_bytes, Some("pages"), done, Some(total_pages_u64))?;
+        Ok(())
+    }
+
+    fn emit_empty_page_progress_if_started(
+        &self,
+        sink: &mut ExtractorSink<'_>,
+        done: u64,
+        total_pages_u64: u64,
+    ) -> SdkResult<()> {
+        if self.emitted_any_text {
+            sink.emit_progress(0, Some("pages"), done, Some(total_pages_u64))?;
+        }
+        Ok(())
+    }
+}
+
 fn should_escalate_for_ocr_preflight(has_text: bool, probe: ImageProbe) -> Option<&'static str> {
     if has_text {
         return None;
@@ -486,13 +575,18 @@ fn should_escalate_for_ocr_preflight(has_text: bool, probe: ImageProbe) -> Optio
     }
 }
 
-fn preflight_check_ocr_escalation(
+fn preflight_extract_for_ocr(
     doc: &PdfDocument<'_>,
     selected_indices: &[usize],
     max_expanded: u64,
+    cache_byte_limit: u64,
     sink: &ExtractorSink<'_>,
-) -> SdkResult<Option<&'static str>> {
+) -> SdkResult<PreflightOutcome> {
+    let effective_cache_limit = max_expanded.min(cache_byte_limit);
+    let mut pages = Vec::with_capacity(selected_indices.len());
     let mut preflight_text_bytes = 0u64;
+    let mut cached_text_bytes = 0u64;
+
     for &page_idx in selected_indices {
         if sink.is_cancelled() {
             return Err(SdkError::io("extraction cancelled"));
@@ -509,14 +603,151 @@ fn preflight_check_ocr_escalation(
                     "extracted PDF text exceeds AntiBombLimits::max_expanded_bytes",
                 ));
             }
+            if cached_text_bytes.saturating_add(page_bytes) <= effective_cache_limit {
+                cached_text_bytes = cached_text_bytes.saturating_add(page_bytes);
+                pages.push(PreflightPage::Meaningful(page_text));
+            } else {
+                drop(page_text);
+                pages.push(PreflightPage::DeferredMeaningful);
+            }
         } else {
+            drop(page_text);
             let probe = probe_page_for_images(&page, &|| sink.is_cancelled())?;
             if let Some(detail) = should_escalate_for_ocr_preflight(false, probe) {
-                return Ok(Some(detail));
+                return Ok(PreflightOutcome::Escalate(detail));
+            }
+            pages.push(PreflightPage::EmptyNoImages);
+        }
+    }
+    Ok(PreflightOutcome::Ready(pages))
+}
+
+fn emit_preflight_pages(
+    doc: &PdfDocument<'_>,
+    selected_indices: &[usize],
+    preflight_pages: &mut [PreflightPage],
+    total_pages_u64: u64,
+    max_expanded: u64,
+    estimated: bool,
+    sink: &mut ExtractorSink<'_>,
+) -> SdkResult<ExtractOutcome> {
+    let mut emit_state = PageEmitState::new();
+
+    for (step, (&page_idx, slot)) in selected_indices
+        .iter()
+        .zip(preflight_pages.iter_mut())
+        .enumerate()
+    {
+        if sink.is_cancelled() {
+            return Err(SdkError::io("extraction cancelled"));
+        }
+        let done = u64::try_from(step + 1).unwrap_or(u64::MAX);
+        match mem::replace(slot, PreflightPage::EmptyNoImages) {
+            PreflightPage::Meaningful(page_text) => {
+                emit_state.emit_meaningful_page(
+                    sink,
+                    page_idx,
+                    done,
+                    total_pages_u64,
+                    max_expanded,
+                    &page_text,
+                )?;
+            }
+            PreflightPage::DeferredMeaningful => {
+                let page = load_page(doc, page_idx)?;
+                let remaining_budget =
+                    max_expanded.saturating_sub(emit_state.cumulative_text_bytes);
+                let page_text =
+                    extract_page_text(&page, page_idx, remaining_budget, &|| sink.is_cancelled())?;
+                if has_meaningful_text(&page_text) {
+                    emit_state.emit_meaningful_page(
+                        sink,
+                        page_idx,
+                        done,
+                        total_pages_u64,
+                        max_expanded,
+                        &page_text,
+                    )?;
+                } else {
+                    emit_state.emit_empty_page_progress_if_started(sink, done, total_pages_u64)?;
+                }
+            }
+            PreflightPage::EmptyNoImages => {
+                emit_state.emit_empty_page_progress_if_started(sink, done, total_pages_u64)?;
             }
         }
     }
-    Ok(None)
+
+    if !emit_state.emitted_any_text {
+        return finish_textless_pdf_outcome(
+            sink,
+            ImageProbe::NotFound,
+            selected_indices.len(),
+            total_pages_u64,
+            estimated,
+        );
+    }
+
+    Ok(ExtractOutcome::Completed {
+        estimated,
+        encoding: Some(String::from("utf-8")),
+        detected_format: Some(String::from("pdf")),
+    })
+}
+
+fn emit_streaming_pages(
+    doc: &PdfDocument<'_>,
+    selected_indices: &[usize],
+    total_pages_u64: u64,
+    max_expanded: u64,
+    estimated: bool,
+    sink: &mut ExtractorSink<'_>,
+) -> SdkResult<ExtractOutcome> {
+    let mut emit_state = PageEmitState::new();
+    let mut image_probe = ImageProbe::NotFound;
+
+    for (step, &page_idx) in selected_indices.iter().enumerate() {
+        if sink.is_cancelled() {
+            return Err(SdkError::io("extraction cancelled"));
+        }
+
+        let page = load_page(doc, page_idx)?;
+        let remaining_budget = max_expanded.saturating_sub(emit_state.cumulative_text_bytes);
+        let page_text =
+            extract_page_text(&page, page_idx, remaining_budget, &|| sink.is_cancelled())?;
+        let done = u64::try_from(step + 1).unwrap_or(u64::MAX);
+
+        if has_meaningful_text(&page_text) {
+            emit_state.emit_meaningful_page(
+                sink,
+                page_idx,
+                done,
+                total_pages_u64,
+                max_expanded,
+                &page_text,
+            )?;
+        } else if emit_state.emitted_any_text {
+            emit_state.emit_empty_page_progress_if_started(sink, done, total_pages_u64)?;
+        } else if image_probe == ImageProbe::NotFound {
+            image_probe = probe_page_for_images(&page, &|| sink.is_cancelled())?;
+        }
+    }
+
+    if !emit_state.emitted_any_text {
+        return finish_textless_pdf_outcome(
+            sink,
+            image_probe,
+            selected_indices.len(),
+            total_pages_u64,
+            estimated,
+        );
+    }
+
+    Ok(ExtractOutcome::Completed {
+        estimated,
+        encoding: Some(String::from("utf-8")),
+        detected_format: Some(String::from("pdf")),
+    })
 }
 
 struct ObjectInspectBudget<'a> {
@@ -582,6 +813,9 @@ fn finish_textless_pdf_outcome(
 }
 
 fn load_page<'a>(doc: &PdfDocument<'a>, page_idx: usize) -> SdkResult<PdfPage<'a>> {
+    #[cfg(test)]
+    tests::record_page_load_call();
+
     let idx_i32 = i32::try_from(page_idx)
         .map_err(|_| SdkError::invalid_argument("PDF page index exceeds i32::MAX"))?;
     doc.pages()
@@ -594,7 +828,10 @@ fn extract_page_text(
     page_idx: usize,
     remaining_budget: u64,
     is_cancelled: &dyn Fn() -> bool,
-) -> SdkResult<String> {
+) -> SdkResult<ZeroizingPageText> {
+    #[cfg(test)]
+    tests::record_page_extract_call();
+
     let text_page = page.text().map_err(|err| {
         SdkError::io(format!(
             "failed to extract PDF text page {}: {err}",
@@ -603,7 +840,7 @@ fn extract_page_text(
     })?;
     let char_count = text_page.len();
     if char_count <= 0 {
-        return Ok(String::new());
+        return Ok(ZeroizingPageText::default());
     }
     let char_count_u64 = u64::try_from(char_count).unwrap_or(u64::MAX);
     let max_chars_for_budget = remaining_budget
@@ -624,7 +861,7 @@ fn extract_page_text(
             .min(u64::try_from(MAX_INITIAL_TEXT_CAPACITY).unwrap_or(u64::MAX)),
     )
     .unwrap_or(0);
-    let mut out = String::with_capacity(initial_cap);
+    let mut out = ZeroizingPageText::with_capacity(initial_cap);
     let mut pending_high_surrogate: Option<u16> = None;
 
     for (idx, ch) in text_page.chars().iter().enumerate() {
@@ -632,9 +869,12 @@ fn extract_page_text(
             return Err(SdkError::io("extraction cancelled"));
         }
         let code = ch.unicode_value();
-        push_decoded_codepoint(&mut out, &mut pending_high_surrogate, code, || {
-            ch.is_hyphen().unwrap_or(false)
-        });
+        push_decoded_codepoint(
+            out.as_mut_string(),
+            &mut pending_high_surrogate,
+            code,
+            || ch.is_hyphen().unwrap_or(false),
+        );
         if u64::try_from(out.len()).unwrap_or(u64::MAX) > remaining_budget {
             return Err(SdkError::resource_limit(
                 "extracted PDF text exceeds AntiBombLimits::max_expanded_bytes",
@@ -795,6 +1035,9 @@ fn inspect_indexed_objects<'a>(
 fn emit_page_text_chunks(sink: &mut ExtractorSink<'_>, page_text: &str) -> SdkResult<()> {
     let mut byte_offset = 0usize;
     while byte_offset < page_text.len() {
+        if byte_offset > 0 && sink.is_cancelled() {
+            return Err(SdkError::io("extraction cancelled"));
+        }
         let mut end = (byte_offset + TEXT_EMIT_CHUNK_BYTES).min(page_text.len());
         while end < page_text.len() && !page_text.is_char_boundary(end) {
             end -= 1;
@@ -837,10 +1080,12 @@ ads_plugin_sdk::export_native_plugin!(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::ffi::c_char;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::ptr;
+    use std::time::Instant;
 
     use ads_plugin::manifest::{ConfigSchema, PluginLocales, PluginManifest};
     use ads_plugin::native_abi::{
@@ -859,7 +1104,33 @@ mod tests {
     use super::{
         ImageProbe, MAX_XOBJECT_FORM_DEPTH, PdfiumExtractor, has_meaningful_text,
         push_decoded_codepoint, select_page_indices, should_escalate_for_ocr_preflight,
+        zeroize_vec_to_capacity,
     };
+
+    thread_local! {
+        static TEST_PAGE_LOAD_CALLS: Cell<usize> = const { Cell::new(0) };
+        static TEST_PAGE_EXTRACT_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_page_load_call() {
+        TEST_PAGE_LOAD_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(super) fn record_page_extract_call() {
+        TEST_PAGE_EXTRACT_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    fn reset_page_call_counters() {
+        TEST_PAGE_LOAD_CALLS.with(|c| c.set(0));
+        TEST_PAGE_EXTRACT_CALLS.with(|c| c.set(0));
+    }
+
+    fn page_call_counters() -> (usize, usize) {
+        (
+            TEST_PAGE_LOAD_CALLS.with(Cell::get),
+            TEST_PAGE_EXTRACT_CALLS.with(Cell::get),
+        )
+    }
 
     fn pdfium_lib_dir() -> Option<String> {
         let has_lib = |dir: &Path| Pdfium::pdfium_platform_library_name_at_path(dir).is_file();
@@ -1018,6 +1289,7 @@ mod tests {
         skipped_reason: Option<u32>,
         escalated: Option<(u32, String)>,
         cancelled: bool,
+        cancel_after_chunks: Option<usize>,
     }
 
     impl ExtractorSinkOps for RecordingSink {
@@ -1049,6 +1321,12 @@ mod tests {
                 base_offset,
                 offset_map: offset_map.cloned(),
             });
+            if self
+                .cancel_after_chunks
+                .is_some_and(|limit| self.chunks.len() >= limit)
+            {
+                self.cancelled = true;
+            }
             Ok(())
         }
 
@@ -2112,5 +2390,342 @@ mod tests {
                 .text
                 .contains("DigitalPageThree-0987654321")
         );
+    }
+
+    fn build_parity_12_page_pdf() -> Vec<u8> {
+        // 12-page PDF covering regular text, rotated text, blank pages,
+        // whitespace-only pages, and a >128 KiB multi-chunk text page.
+        let big_page_invocations = "q /FmBig Do Q\n".repeat(280);
+        let mut builder = TestPdfBuilder::new();
+        let page_count = 12usize;
+        builder.push_obj(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let kids: String = (0..page_count)
+            .map(|i| format!("{} 0 R", 5 + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        builder.push_obj(
+            format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n")
+                .as_bytes(),
+        );
+        builder
+            .push_obj(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+        let repeated_line = format!("BT /F1 10 Tf 36 700 Td ({}) Tj ET", "M".repeat(520));
+        let form_id = builder.push_stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >>",
+            repeated_line.as_bytes(),
+        );
+        assert_eq!(form_id, 4);
+
+        for i in 0..page_count {
+            let page_obj_id = 5 + i;
+            let content_obj_id = 5 + page_count + i;
+            let xobj_res = if i == 5 {
+                " /XObject << /FmBig 4 0 R >>"
+            } else {
+                ""
+            };
+            builder.push_obj(
+                format!(
+                    "{page_obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >>{xobj_res} >> /Contents {content_obj_id} 0 R >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+        }
+        for i in 0..page_count {
+            let stream = match i {
+                1 | 8 => String::new(),
+                4 => String::from("BT /F1 12 Tf 72 700 Td (   \\001) Tj ET"),
+                5 => big_page_invocations.clone(),
+                3 => String::from(
+                    "q 0 1 -1 0 100 100 cm BT /F1 12 Tf (RotatedParityToken-04) Tj ET Q",
+                ),
+                _ => format!(
+                    "BT /F1 12 Tf 72 700 Td (ParityPageMarker-{:02}) Tj ET",
+                    i + 1
+                ),
+            };
+            builder.push_stream_obj("", stream.as_bytes());
+        }
+        builder.finish(None)
+    }
+
+    #[test]
+    fn ocr_available_matches_non_ocr_output_bit_for_bit_with_single_page_pass() {
+        let plugin = init_test_plugin();
+        let pdf_bytes = build_parity_12_page_pdf();
+        let page_count = 12usize;
+
+        let plans = [
+            ("full", ReadPlan::Full, page_count),
+            (
+                "fast_scan",
+                ReadPlan::FastScan {
+                    seed: 19,
+                    num_windows: 5,
+                    window_size: 4096,
+                },
+                5,
+            ),
+        ];
+
+        for (label, plan, expected_inspected_pages) in plans {
+            reset_page_call_counters();
+            let (no_ocr_outcome, no_ocr_sink) = run_extract_with_ocr(
+                &plugin,
+                pdf_bytes.clone(),
+                plan,
+                AntiBombLimits::default(),
+                false,
+            )
+            .expect("extract with ocr_available=false");
+            let (no_ocr_loads, no_ocr_extracts) = page_call_counters();
+
+            reset_page_call_counters();
+            let (ocr_outcome, ocr_sink) = run_extract_with_ocr(
+                &plugin,
+                pdf_bytes.clone(),
+                plan,
+                AntiBombLimits::default(),
+                true,
+            )
+            .expect("extract with ocr_available=true");
+            let (ocr_loads, ocr_extracts) = page_call_counters();
+
+            assert_eq!(ocr_outcome, no_ocr_outcome, "{label}: outcome mismatch");
+            assert_eq!(
+                ocr_sink.chunks, no_ocr_sink.chunks,
+                "{label}: chunks/locators mismatch"
+            );
+            assert_eq!(
+                ocr_sink.progress_events, no_ocr_sink.progress_events,
+                "{label}: progress events mismatch"
+            );
+            assert_eq!(
+                no_ocr_loads, expected_inspected_pages,
+                "{label}: baseline page loads"
+            );
+            assert_eq!(
+                no_ocr_extracts, expected_inspected_pages,
+                "{label}: baseline page extracts"
+            );
+            assert_eq!(
+                ocr_loads, expected_inspected_pages,
+                "{label}: ocr_available=true must load each selected page strictly once"
+            );
+            assert_eq!(
+                ocr_extracts, expected_inspected_pages,
+                "{label}: ocr_available=true must extract each selected page strictly once"
+            );
+        }
+    }
+
+    #[test]
+    fn scanned_and_hybrid_pdfs_escalate_identically_with_ocr_available() {
+        let plugin = init_test_plugin();
+
+        // 1. All-scanned PDF escalates on page 1 without inspecting remaining pages
+        let scanned_4p = build_multipage_scanned_pdf(&[true, true, true, true], &[]);
+        reset_page_call_counters();
+        let (scanned_outcome, scanned_sink) = run_extract_with_ocr(
+            &plugin,
+            scanned_4p,
+            ReadPlan::Full,
+            AntiBombLimits::default(),
+            true,
+        )
+        .expect("all-scanned with ocr_available=true");
+        let (scanned_loads, scanned_extracts) = page_call_counters();
+        assert_eq!(
+            scanned_outcome,
+            ExtractOutcome::Escalate {
+                reason_code: ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY,
+                detail: String::from("PDF contains textless page with image objects"),
+            }
+        );
+        assert_eq!(scanned_sink.chunks.len(), 0);
+        assert_eq!(scanned_sink.progress_events.len(), 0);
+        assert_eq!(scanned_loads, 1);
+        assert_eq!(scanned_extracts, 1);
+
+        // 2. Hybrid 4-page PDF (text, blank, scanned image, text) escalates at page 3
+        let hybrid_4p = build_multipage_scanned_pdf(
+            &[false, false, true, false],
+            &[
+                (0, " BT /F1 12 Tf 72 700 Td (DigitalOne) Tj ET"),
+                (3, " BT /F1 12 Tf 72 700 Td (DigitalFour) Tj ET"),
+            ],
+        );
+        reset_page_call_counters();
+        let (hybrid_outcome, hybrid_sink) = run_extract_with_ocr(
+            &plugin,
+            hybrid_4p,
+            ReadPlan::Full,
+            AntiBombLimits::default(),
+            true,
+        )
+        .expect("hybrid 4p with ocr_available=true");
+        let (hybrid_loads, hybrid_extracts) = page_call_counters();
+        assert_eq!(
+            hybrid_outcome,
+            ExtractOutcome::Escalate {
+                reason_code: ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY,
+                detail: String::from("PDF contains textless page with image objects"),
+            }
+        );
+        assert_eq!(hybrid_sink.chunks.len(), 0);
+        assert_eq!(hybrid_sink.progress_events.len(), 0);
+        assert_eq!(hybrid_loads, 3);
+        assert_eq!(hybrid_extracts, 3);
+    }
+
+    #[test]
+    fn bounded_preflight_cache_overflow_and_cancel_zeroization_preserve_invariants() {
+        // 1. Direct verification that zeroize_vec_to_capacity zeroes 0..capacity
+        let mut secret_buf = Vec::with_capacity(64);
+        secret_buf.extend_from_slice(b"SensitiveToken-4111-2222-3333-4444");
+        zeroize_vec_to_capacity(&mut secret_buf);
+        assert_eq!(secret_buf.len(), 64);
+        assert!(secret_buf.iter().all(|&b| b == 0));
+
+        let plugin = init_test_plugin();
+        let pdf_bytes = build_pdf_with_pages(
+            &[
+                "BT /F1 12 Tf 72 700 Td (CachedPageOne-AlphaBravoCharlie) Tj ET",
+                "BT /F1 12 Tf 72 700 Td (DeferredPageTwo-DeltaEchoFoxtrot) Tj ET",
+                "BT /F1 12 Tf 72 700 Td (DeferredPageThree-GolfHotelIndia) Tj ET",
+            ],
+            false,
+        );
+
+        // 2. Tiny preflight cache limit (40 bytes) forces pages 2 & 3 through DeferredMeaningful
+        // while producing bit-for-bit identical output to full caching / non-OCR streaming.
+        let (_, expected_sink) = run_extract_with_ocr(
+            &plugin,
+            pdf_bytes.clone(),
+            ReadPlan::Full,
+            AntiBombLimits::default(),
+            false,
+        )
+        .expect("baseline non-ocr");
+
+        let mut src_ops = MemSource::new(pdf_bytes.clone());
+        let mut src = ExtractorSource::new(&mut src_ops);
+        let mut capped_sink_ops = RecordingSink::default();
+        let mut capped_sink = ExtractorSink::new(&mut capped_sink_ops);
+        let ctx = ExtractContext {
+            file_name: Some("capped.pdf"),
+            extension: Some("pdf"),
+            mime_hint: Some("application/pdf"),
+            read_plan: ReadPlan::Full,
+            limits: AntiBombLimits::default(),
+            max_cpu_threads: 1,
+            ocr_available: true,
+        };
+        let capped_outcome = plugin
+            .extract_with_preflight_cache_limit(&mut src, &ctx, &mut capped_sink, 40)
+            .expect("capped preflight cache extract");
+        assert!(matches!(capped_outcome, ExtractOutcome::Completed { .. }));
+        assert_eq!(capped_sink_ops.chunks, expected_sink.chunks);
+        assert_eq!(
+            capped_sink_ops.progress_events,
+            expected_sink.progress_events
+        );
+
+        // 3. Cancellation after emitting page 1 stops immediately without emitting pages 2..=3.
+        let mut cancel_src_ops = MemSource::new(pdf_bytes);
+        let mut cancel_src = ExtractorSource::new(&mut cancel_src_ops);
+        let mut cancel_sink_ops = RecordingSink {
+            cancel_after_chunks: Some(1),
+            ..RecordingSink::default()
+        };
+        let mut cancel_sink = ExtractorSink::new(&mut cancel_sink_ops);
+        reset_page_call_counters();
+        let err = plugin
+            .extract_with_preflight_cache_limit(&mut cancel_src, &ctx, &mut cancel_sink, u64::MAX)
+            .unwrap_err();
+        let (loads_on_cancel, extracts_on_cancel) = page_call_counters();
+        assert!(err.message().contains("cancelled"), "unexpected err: {err}");
+        assert_eq!(cancel_sink_ops.chunks.len(), 1);
+        assert_eq!(loads_on_cancel, 3);
+        assert_eq!(extracts_on_cancel, 3);
+    }
+
+    fn build_synthetic_100_page_text_pdf() -> Vec<u8> {
+        use std::fmt::Write as _;
+
+        let mut streams = Vec::with_capacity(100);
+        for page_num in 1..=100 {
+            let mut stream = String::from("BT /F1 11 Tf 48 740 Td 14 TL ");
+            for line in 1..=20 {
+                let _ = write!(
+                    stream,
+                    "(Page {page_num:03} Line {line:02}: Quarterly customer statement summary ref-{page_num:03}-{line:02} balance 12345.67 USD) ' "
+                );
+            }
+            stream.push_str("ET");
+            streams.push(stream);
+        }
+        let refs: Vec<&str> = streams.iter().map(String::as_str).collect();
+        build_pdf_with_pages(&refs, false)
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark: cargo test --release -p ads-extractor-pdfium bench_100_page_text_pdf_ocr_available -- --ignored --nocapture"]
+    fn bench_100_page_text_pdf_ocr_available() {
+        const PAGES: usize = 100;
+        const PAGES_U32: u32 = 100;
+        const ITERS: usize = 25;
+        const ITERS_U32: u32 = 25;
+
+        let plugin = init_test_plugin();
+        let pdf_bytes = build_synthetic_100_page_text_pdf();
+
+        for ocr_flag in [false, true] {
+            let _ = run_extract_with_ocr(
+                &plugin,
+                pdf_bytes.clone(),
+                ReadPlan::Full,
+                AntiBombLimits::default(),
+                ocr_flag,
+            )
+            .expect("warmup extract");
+        }
+
+        for ocr_available in [false, true] {
+            let mut samples_ms = Vec::with_capacity(ITERS);
+            reset_page_call_counters();
+            let total_start = Instant::now();
+            for _ in 0..ITERS {
+                let iter_start = Instant::now();
+                let (outcome, sink_ops) = run_extract_with_ocr(
+                    &plugin,
+                    pdf_bytes.clone(),
+                    ReadPlan::Full,
+                    AntiBombLimits::default(),
+                    ocr_available,
+                )
+                .expect("benchmark extract");
+                samples_ms.push(iter_start.elapsed().as_secs_f64() * 1_000.0);
+                assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
+                assert_eq!(sink_ops.chunks.len(), PAGES);
+            }
+            let total_elapsed = total_start.elapsed();
+            let (total_loads, total_extracts) = page_call_counters();
+            let loads_per_doc = total_loads / ITERS;
+            let extracts_per_doc = total_extracts / ITERS;
+            assert_eq!(loads_per_doc, PAGES);
+            assert_eq!(extracts_per_doc, PAGES);
+
+            samples_ms.sort_by(f64::total_cmp);
+            let median_ms = samples_ms[ITERS / 2];
+            let mean_ms = (total_elapsed.as_secs_f64() * 1_000.0) / f64::from(ITERS_U32);
+            let total_pages = f64::from(PAGES_U32 * ITERS_U32);
+            let pages_per_sec = total_pages / total_elapsed.as_secs_f64();
+            println!(
+                "[bench_100_page_text_pdf] ocr_available={ocr_available:<5} pdf_bytes={} iters={ITERS} total_ms={:.2} mean_ms={mean_ms:.2} median_ms={median_ms:.2} pages_per_s={pages_per_sec:.1} loads_per_doc={loads_per_doc} extracts_per_doc={extracts_per_doc}",
+                pdf_bytes.len(),
+                total_elapsed.as_secs_f64() * 1_000.0,
+            );
+        }
     }
 }
