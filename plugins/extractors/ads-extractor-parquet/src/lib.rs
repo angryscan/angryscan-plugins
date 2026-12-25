@@ -3,6 +3,7 @@
 //! Reads directly over `ads_extractor_source_v1_t` (`read_at`/`total_len`) via a custom
 //! [`parquet::file::reader::ChunkReader`] without creating temporary files on disk.
 
+use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::marker::PhantomData;
 use std::ptr;
@@ -13,7 +14,7 @@ use ads_plugin_sdk::{
     ExtractorSink, ExtractorSource, ExtractorTierScore, HostContext, LocatorSegment, NativePlugin,
     ProbeInfo, ProbeMatch, ReadPlan, RecordFieldV2, ResolvedLocatorText, SdkError, SdkResult,
 };
-use arrow_array::RecordBatch;
+use arrow_array::{Array, LargeStringArray, RecordBatch, StringArray, StringViewArray};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use bytes::Bytes;
 use parquet::arrow::ProjectionMask;
@@ -288,7 +289,8 @@ impl ExtractorPlugin for ParquetExtractor {
         let parquet_meta = arrow_meta.metadata();
         let num_row_groups = parquet_meta.num_row_groups();
         let schema = arrow_meta.schema().clone();
-        let col_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+        let col_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let num_cols = col_names.len();
 
         let (selected_rgs, row_limit_per_rg, mut estimated) = match ctx.read_plan {
             ReadPlan::Full => (
@@ -318,6 +320,11 @@ impl ExtractorPlugin for ParquetExtractor {
 
         let mut cumulative_bytes = 0u64;
         let mut emitted_any = false;
+        let mut scratch_buf = ZeroizingScratch::with_capacity(256);
+        let mut row_locator_buf = String::with_capacity(32);
+        let mut cells_store: Vec<(usize, CellText<'static>)> = Vec::with_capacity(num_cols);
+        let mut segs_store: Vec<LocatorSegment<'static>> = Vec::with_capacity(num_cols);
+        let mut fields_store: Vec<RecordFieldV2<'static>> = Vec::with_capacity(num_cols);
 
         for (step, &rg_idx) in selected_rgs.iter().enumerate() {
             if sink.is_cancelled() {
@@ -359,7 +366,7 @@ impl ExtractorPlugin for ParquetExtractor {
                         "failed to decode Parquet batch in rg={rg_idx}: {err}"
                     ))
                 })?;
-                let formatters = build_batch_formatters(&batch);
+                let columns = build_batch_columns(&batch);
 
                 for local_row in 0..batch.num_rows() {
                     if sink.is_cancelled() {
@@ -370,29 +377,82 @@ impl ExtractorPlugin for ParquetExtractor {
                         break;
                     }
 
-                    let row_locator = format!("rg={rg_idx}:row={row_idx}");
-                    let mut owned_cells: Vec<(usize, String)> = Vec::with_capacity(col_names.len());
+                    scratch_buf.clear();
+                    let mut cells: Vec<(usize, CellText<'_>)> = recycle_vec(cells_store);
                     let mut row_bytes = 0u64;
 
-                    for (col_idx, fmt_opt) in formatters.iter().enumerate() {
-                        let Some(formatter) = fmt_opt else {
-                            continue;
-                        };
-                        if batch.column(col_idx).is_null(local_row) {
-                            continue;
-                        }
-                        let text = truncate_utf8(
-                            formatter.value(local_row).to_string(),
-                            self.config.max_cell_bytes,
-                        );
-                        if !text.is_empty() {
-                            row_bytes = row_bytes
-                                .saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
-                            owned_cells.push((col_idx, text));
+                    for (col_idx, col_kind) in columns.iter().enumerate() {
+                        match col_kind {
+                            BatchColumn::Unsupported => {}
+                            BatchColumn::Utf8(arr) => {
+                                if !arr.is_null(local_row) {
+                                    let text = truncate_utf8_str(
+                                        arr.value(local_row),
+                                        self.config.max_cell_bytes,
+                                    );
+                                    if !text.is_empty() {
+                                        row_bytes = row_bytes.saturating_add(
+                                            u64::try_from(text.len()).unwrap_or(u64::MAX),
+                                        );
+                                        cells.push((col_idx, CellText::Borrowed(text)));
+                                    }
+                                }
+                            }
+                            BatchColumn::LargeUtf8(arr) => {
+                                if !arr.is_null(local_row) {
+                                    let text = truncate_utf8_str(
+                                        arr.value(local_row),
+                                        self.config.max_cell_bytes,
+                                    );
+                                    if !text.is_empty() {
+                                        row_bytes = row_bytes.saturating_add(
+                                            u64::try_from(text.len()).unwrap_or(u64::MAX),
+                                        );
+                                        cells.push((col_idx, CellText::Borrowed(text)));
+                                    }
+                                }
+                            }
+                            BatchColumn::Utf8View(arr) => {
+                                if !arr.is_null(local_row) {
+                                    let text = truncate_utf8_str(
+                                        arr.value(local_row),
+                                        self.config.max_cell_bytes,
+                                    );
+                                    if !text.is_empty() {
+                                        row_bytes = row_bytes.saturating_add(
+                                            u64::try_from(text.len()).unwrap_or(u64::MAX),
+                                        );
+                                        cells.push((col_idx, CellText::Borrowed(text)));
+                                    }
+                                }
+                            }
+                            BatchColumn::Formatted(formatter) => {
+                                if !batch.column(col_idx).is_null(local_row) {
+                                    let start = scratch_buf.len();
+                                    let _ = write!(
+                                        scratch_buf.as_mut_string(),
+                                        "{}",
+                                        formatter.value(local_row)
+                                    );
+                                    truncate_scratch_utf8(
+                                        scratch_buf.as_mut_string(),
+                                        start,
+                                        self.config.max_cell_bytes,
+                                    );
+                                    let end = scratch_buf.len();
+                                    if end > start {
+                                        let cell_len = end - start;
+                                        row_bytes = row_bytes.saturating_add(
+                                            u64::try_from(cell_len).unwrap_or(u64::MAX),
+                                        );
+                                        cells.push((col_idx, CellText::Scratch { start, end }));
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    if !owned_cells.is_empty() {
+                    if !cells.is_empty() {
                         cumulative_bytes = cumulative_bytes.saturating_add(row_bytes);
                         if cumulative_bytes > max_expanded {
                             return Err(SdkError::resource_limit(
@@ -400,37 +460,46 @@ impl ExtractorPlugin for ParquetExtractor {
                             ));
                         }
 
+                        row_locator_buf.clear();
+                        let _ = write!(row_locator_buf, "rg={rg_idx}:row={row_idx}");
+                        let row_locator = row_locator_buf.as_str();
+                        let scratch_str = scratch_buf.as_str();
+
                         // Strictly 1 logical row = 1 RecordBatch.
-                        let segs: Vec<LocatorSegment<'_>> = owned_cells
-                            .iter()
-                            .map(|(col_idx, text)| LocatorSegment::DbRecord {
+                        let mut segs: Vec<LocatorSegment<'_>> = recycle_vec(segs_store);
+                        for (col_idx, cell_text) in &cells {
+                            segs.push(LocatorSegment::DbRecord {
                                 schema: None,
                                 table: "parquet",
-                                row_locator: row_locator.as_str(),
-                                column: col_names[*col_idx].as_str(),
+                                row_locator,
+                                column: col_names[*col_idx],
                                 byte_range: Some((
                                     0,
-                                    u64::try_from(text.len()).unwrap_or(u64::MAX),
+                                    u64::try_from(cell_text.len()).unwrap_or(u64::MAX),
                                 )),
-                            })
-                            .collect();
+                            });
+                        }
 
-                        let fields: Vec<RecordFieldV2<'_>> = owned_cells
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, (col_idx, text))| RecordFieldV2 {
-                                name: col_names[*col_idx].as_str(),
-                                value: text.as_str(),
+                        let mut fields: Vec<RecordFieldV2<'_>> = recycle_vec(fields_store);
+                        for (idx, (col_idx, cell_text)) in cells.iter().enumerate() {
+                            fields.push(RecordFieldV2 {
+                                name: col_names[*col_idx],
+                                value: cell_text.as_str(scratch_str),
                                 locator_segments: &segs[idx..=idx],
                                 offset_map: None,
-                            })
-                            .collect();
+                            });
+                        }
 
-                        sink.emit_record_batch_v2(&fields)?;
+                        let emit_res = sink.emit_record_batch_v2(&fields);
+                        fields_store = recycle_vec(fields);
+                        segs_store = recycle_vec(segs);
+                        emit_res?;
+
                         emitted_any = true;
                         rg_bytes = rg_bytes.saturating_add(row_bytes);
                     }
 
+                    cells_store = recycle_vec(cells);
                     row_idx = row_idx.saturating_add(1);
                 }
 
@@ -524,16 +593,122 @@ impl ExtractorPlugin for ParquetExtractor {
     }
 }
 
-fn build_batch_formatters(batch: &RecordBatch) -> Vec<Option<ArrayFormatter<'_>>> {
+struct ZeroizingScratch(String);
+
+impl ZeroizingScratch {
+    fn with_capacity(cap: usize) -> Self {
+        Self(String::with_capacity(cap))
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[inline]
+    fn as_mut_string(&mut self) -> &mut String {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingScratch {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        bytes.resize(bytes.capacity(), 0);
+        std::hint::black_box(bytes.as_mut_slice());
+    }
+}
+
+enum CellText<'a> {
+    Borrowed(&'a str),
+    Scratch { start: usize, end: usize },
+}
+
+impl<'a> CellText<'a> {
+    #[inline]
+    fn as_str(&self, scratch: &'a str) -> &'a str {
+        match *self {
+            Self::Borrowed(s) => s,
+            Self::Scratch { start, end } => &scratch[start..end],
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match *self {
+            Self::Borrowed(s) => s.len(),
+            Self::Scratch { start, end } => end - start,
+        }
+    }
+}
+
+#[inline]
+fn recycle_vec<T, U>(mut v: Vec<T>) -> Vec<U> {
+    v.clear();
+    v.into_iter().map(|_| unreachable!()).collect()
+}
+
+enum BatchColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Formatted(ArrayFormatter<'a>),
+    Unsupported,
+}
+
+fn build_batch_columns(batch: &RecordBatch) -> Vec<BatchColumn<'_>> {
     let opts = FormatOptions::default();
     let mut out = Vec::with_capacity(batch.num_columns());
     for col in batch.columns() {
-        match ArrayFormatter::try_new(col.as_ref(), &opts) {
-            Ok(fmt) => out.push(Some(fmt)),
-            Err(_) => out.push(None),
+        let any = col.as_any();
+        if let Some(arr) = any.downcast_ref::<StringArray>() {
+            out.push(BatchColumn::Utf8(arr));
+        } else if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
+            out.push(BatchColumn::LargeUtf8(arr));
+        } else if let Some(arr) = any.downcast_ref::<StringViewArray>() {
+            out.push(BatchColumn::Utf8View(arr));
+        } else if let Ok(fmt) = ArrayFormatter::try_new(col.as_ref(), &opts) {
+            out.push(BatchColumn::Formatted(fmt));
+        } else {
+            out.push(BatchColumn::Unsupported);
         }
     }
     out
+}
+
+#[inline]
+fn truncate_utf8_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[inline]
+fn truncate_scratch_utf8(buf: &mut String, start: usize, max_bytes: usize) {
+    if buf.len() - start <= max_bytes {
+        return;
+    }
+    let mut end = start + max_bytes;
+    while end > start && !buf.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf.truncate(end);
 }
 
 fn select_row_group_indices(total_rgs: usize, num_windows: u64) -> Vec<usize> {
@@ -561,7 +736,7 @@ fn select_row_group_indices(total_rgs: usize, num_windows: u64) -> Vec<usize> {
     indices
 }
 
-fn truncate_utf8(s: String, max_bytes: usize) -> String {
+fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s;
     }
@@ -569,7 +744,8 @@ fn truncate_utf8(s: String, max_bytes: usize) -> String {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    s[..end].to_owned()
+    s.truncate(end);
+    s
 }
 
 fn extract_parquet_locator<'a>(segments: &'a [LocatorSegment<'a>]) -> Option<(&'a str, &'a str)> {
@@ -969,5 +1145,347 @@ mod tests {
             }
         );
         assert_eq!(rec.batches.len(), 256);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn preserves_exact_formatting_truncation_and_vec_reuse_across_arrow_types() {
+        use arrow_array::{
+            BinaryArray, BooleanArray, Date32Array, Float64Array, LargeStringArray, StringViewArray,
+        };
+        use arrow_cast::display::{ArrayFormatter, FormatOptions};
+
+        // Verify recycle_vec reuses the exact heap buffer in safe Rust.
+        let mut store: Vec<LocatorSegment<'static>> = Vec::with_capacity(16);
+        let ptr_before = store.as_ptr() as usize;
+        let cap_before = store.capacity();
+        {
+            let local = String::from("rg=0:row=0");
+            let mut segs: Vec<LocatorSegment<'_>> = super::recycle_vec(store);
+            segs.push(LocatorSegment::DbRecord {
+                schema: None,
+                table: "parquet",
+                row_locator: local.as_str(),
+                column: "c",
+                byte_range: Some((0, 1)),
+            });
+            store = super::recycle_vec(segs);
+        }
+        assert_eq!(store.as_ptr() as usize, ptr_before);
+        assert_eq!(store.capacity(), cap_before);
+
+        // Build multi-type batch including Utf8, LargeUtf8, Utf8View, Float64 (NaN/inf/-0.0),
+        // Boolean, Date32, Binary, nulls, empty strings, and multibyte UTF-8 exceeding 256 B.
+        let long_utf8 = "П".repeat(200); // 400 UTF-8 bytes; 256-byte limit cuts cleanly at 256 B (128 chars)
+        let odd_utf8 = format!("a{}", "🌍".repeat(80)); // 1 + 320 bytes; 256-byte limit falls inside a 4-byte emoji -> 253 B
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i64", DataType::Int64, true),
+            Field::new("f64", DataType::Float64, true),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("date", DataType::Date32, true),
+            Field::new("bin", DataType::Binary, true),
+            Field::new("utf8", DataType::Utf8, true),
+            Field::new("large_utf8", DataType::LargeUtf8, true),
+            Field::new("utf8_view", DataType::Utf8View, true),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(i64::MIN),
+                    Some(0),
+                    None,
+                    Some(i64::MAX),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(f64::NAN),
+                    Some(f64::INFINITY),
+                    Some(f64::NEG_INFINITY),
+                    Some(-0.0),
+                ])),
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    None,
+                    Some(true),
+                ])),
+                Arc::new(Date32Array::from(vec![
+                    Some(0),
+                    Some(19_723),
+                    None,
+                    Some(-1),
+                ])),
+                Arc::new(BinaryArray::from(vec![
+                    Some(&b"\xde\xad\xbe\xef"[..]),
+                    Some(&b""[..]),
+                    None,
+                    Some(&[0u8; 300][..]),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some(long_utf8.as_str()),
+                    Some(""),
+                    None,
+                    Some("hello"),
+                ])),
+                Arc::new(LargeStringArray::from(vec![
+                    Some(odd_utf8.as_str()),
+                    None,
+                    Some(""),
+                    Some("large-val"),
+                ])),
+                Arc::new(StringViewArray::from(vec![
+                    Some("short-view"),
+                    Some("another-long-string-view-exceeding-twelve-bytes-inline"),
+                    None,
+                    Some(odd_utf8.as_str()),
+                ])),
+            ],
+        )
+        .expect("multi-type batch");
+
+        let mut bytes = Vec::new();
+        {
+            let mut writer =
+                ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), None).expect("writer");
+            writer.write(&batch).expect("write");
+            writer.close().expect("close");
+        }
+
+        let host = HostContext::empty();
+        let plugin = ParquetExtractor::init(&host, br#"{"max_cell_bytes":256}"#).expect("init");
+        let mut mem = MemSource::new(bytes);
+        let mut source = ExtractorSource::new(&mut mem);
+        let mut rec = RecordingSink::default();
+        let mut sink = ExtractorSink::new(&mut rec);
+        let ctx = ExtractContext {
+            file_name: Some("types.parquet"),
+            extension: Some("parquet"),
+            mime_hint: None,
+            read_plan: ReadPlan::Full,
+            limits: AntiBombLimits::default(),
+            max_cpu_threads: 1,
+            ocr_available: false,
+        };
+        plugin
+            .extract_stream_v2(&host, &mut source, &ctx, &mut sink)
+            .expect("extract");
+
+        // Compare bit-for-bit against direct ArrayFormatter + 256-byte UTF-8 truncation.
+        let opts = FormatOptions::default();
+        let mut expected_batches = Vec::new();
+        for row_idx in 0..batch.num_rows() {
+            let mut expected_row = Vec::new();
+            for col_idx in 0..batch.num_columns() {
+                let col = batch.column(col_idx);
+                if col.is_null(row_idx) {
+                    continue;
+                }
+                let fmt = ArrayFormatter::try_new(col.as_ref(), &opts).expect("formatter");
+                let val = super::truncate_utf8(fmt.value(row_idx).to_string(), 256);
+                if !val.is_empty() {
+                    let col_name = schema.field(col_idx).name().clone();
+                    expected_row.push((
+                        col_name.clone(),
+                        val,
+                        format!("rg=0:row={row_idx}"),
+                        col_name,
+                    ));
+                }
+            }
+            if !expected_row.is_empty() {
+                expected_batches.push(expected_row);
+            }
+        }
+
+        assert_eq!(rec.batches.len(), expected_batches.len());
+        for (actual_row, expected_row) in rec.batches.iter().zip(expected_batches.iter()) {
+            let actual_tuples: Vec<_> = actual_row
+                .iter()
+                .map(|f| {
+                    (
+                        f.name.clone(),
+                        f.value.clone(),
+                        f.row_locator.clone(),
+                        f.column.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(&actual_tuples, expected_row);
+        }
+    }
+
+    #[derive(Default)]
+    struct BenchSink {
+        rows: usize,
+        fields: usize,
+        bytes: usize,
+    }
+
+    impl ExtractorSinkOps for BenchSink {
+        fn emit_chunk(&mut self, _: &str, _: Option<u64>, _: Option<&str>) -> SdkResult<()> {
+            Ok(())
+        }
+        fn emit_chunk_v2(
+            &mut self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<&str>,
+            _: Option<&OffsetMap>,
+        ) -> SdkResult<()> {
+            Ok(())
+        }
+        fn push_locator(&mut self, _: LocatorSegment<'_>) -> SdkResult<()> {
+            Ok(())
+        }
+        fn push_locator_v2(&mut self, _: LocatorSegment<'_>) -> SdkResult<()> {
+            Ok(())
+        }
+        fn pop_locator(&mut self) {}
+        fn open_child_stream<'b>(
+            &'b mut self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<LocatorSegment<'_>>,
+        ) -> SdkResult<ChildStream<'b>> {
+            Err(SdkError::unsupported_dialect("not a container"))
+        }
+        fn open_child_stream_v2<'b>(
+            &'b mut self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<LocatorSegment<'_>>,
+            _: Option<&str>,
+        ) -> SdkResult<ChildStream<'b>> {
+            Err(SdkError::unsupported_dialect("not a container"))
+        }
+        fn emit_record_batch(&mut self, _: &[RecordField<'_>]) -> SdkResult<()> {
+            Ok(())
+        }
+        fn emit_record_batch_v2(&mut self, fields: &[RecordFieldV2<'_>]) -> SdkResult<()> {
+            let fields = std::hint::black_box(fields);
+            self.rows += 1;
+            self.fields += fields.len();
+            for f in fields {
+                self.bytes += f.value.len();
+            }
+            Ok(())
+        }
+        fn emit_progress(
+            &mut self,
+            _: u64,
+            _: Option<&str>,
+            _: u64,
+            _: Option<u64>,
+        ) -> SdkResult<()> {
+            Ok(())
+        }
+        fn skip(&mut self, _: u32) -> SdkResult<()> {
+            Ok(())
+        }
+        fn escalate(&mut self, _: u32, _: &str) -> SdkResult<()> {
+            Ok(())
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    #[ignore = "release throughput benchmark: cargo test --release -p ads-extractor-parquet -- --ignored --nocapture"]
+    #[allow(clippy::cast_precision_loss)]
+    fn bench_parquet_extract_200k_rows() {
+        use arrow_array::{BooleanArray, Float64Array, LargeStringArray};
+        use std::time::Instant;
+
+        const BATCH_LEN: usize = 1_000;
+        const NUM_BATCHES: usize = 200;
+        const TOTAL_ROWS: usize = BATCH_LEN * NUM_BATCHES;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("email", DataType::Utf8, false),
+            Field::new("department", DataType::LargeUtf8, true),
+            Field::new("amount", DataType::Float64, false),
+            Field::new("active", DataType::Boolean, false),
+        ]));
+
+        let ids: Vec<i64> = (0..i64::try_from(BATCH_LEN).unwrap()).collect();
+        let emails: Vec<String> = (0..BATCH_LEN)
+            .map(|i| format!("employee.{i:04}@corp.example.com"))
+            .collect();
+        let depts: Vec<Option<&str>> = (0..BATCH_LEN)
+            .map(|i| (i % 10 != 0).then_some("engineering-platform-core"))
+            .collect();
+        let amounts: Vec<f64> = (0..BATCH_LEN).map(|i| (i as f64) * 1.25 + 10.5).collect();
+        let actives: Vec<bool> = (0..BATCH_LEN).map(|i| i % 2 == 0).collect();
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(emails)),
+                Arc::new(LargeStringArray::from(depts)),
+                Arc::new(Float64Array::from(amounts)),
+                Arc::new(BooleanArray::from(actives)),
+            ],
+        )
+        .expect("record batch");
+
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let mut parquet_bytes = Vec::new();
+        {
+            let mut writer =
+                ArrowWriter::try_new(&mut parquet_bytes, schema, Some(props)).expect("writer");
+            for _ in 0..NUM_BATCHES {
+                writer.write(&batch).expect("write");
+            }
+            writer.close().expect("close");
+        }
+
+        let host = HostContext::empty();
+        let plugin = ParquetExtractor::init(&host, &[]).expect("init");
+        let ctx = ExtractContext {
+            file_name: Some("bench.parquet"),
+            extension: Some("parquet"),
+            mime_hint: None,
+            read_plan: ReadPlan::Full,
+            limits: AntiBombLimits::default(),
+            max_cpu_threads: 1,
+            ocr_available: false,
+        };
+
+        let mut samples_secs = Vec::with_capacity(3);
+        for run in 0..4 {
+            let mut mem = MemSource {
+                data: parquet_bytes.clone(),
+                pos: 0,
+            };
+            let mut source = ExtractorSource::new(&mut mem);
+            let mut bench_sink = BenchSink::default();
+            let mut sink = ExtractorSink::new(&mut bench_sink);
+
+            let t0 = Instant::now();
+            let out = plugin
+                .extract_stream_v2(&host, &mut source, &ctx, &mut sink)
+                .expect("extract");
+            let elapsed = t0.elapsed();
+            assert!(matches!(out, ExtractOutcome::Completed { .. }));
+            assert_eq!(bench_sink.rows, TOTAL_ROWS);
+            assert!(bench_sink.bytes > 0);
+            if run > 0 {
+                samples_secs.push(elapsed.as_secs_f64());
+            }
+        }
+        samples_secs.sort_by(f64::total_cmp);
+        let median_s = samples_secs[samples_secs.len() / 2];
+        let rows_per_sec = (TOTAL_ROWS as f64) / median_s;
+        println!(
+            "[bench] ads-extractor-parquet: rows={TOTAL_ROWS}, median_ms={:.2}, rows_per_sec={rows_per_sec:.0}",
+            median_s * 1_000.0
+        );
     }
 }

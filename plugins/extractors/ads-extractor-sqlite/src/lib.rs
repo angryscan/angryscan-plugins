@@ -10,6 +10,9 @@
 
 mod vfs;
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
 use ads_plugin_sdk::{
     AntiBombLimits, ExtractContext, ExtractOutcome, ExtractorCapabilities, ExtractorPlugin,
     ExtractorSink, ExtractorSource, ExtractorTierScore, HostContext, LocatorSegment, NativePlugin,
@@ -183,6 +186,11 @@ impl ExtractorPlugin for SqliteExtractor {
 
         let mut cumulative_bytes = 0u64;
         let mut emitted_any = false;
+        let mut scratch_buf = ZeroizingScratch::with_capacity(256);
+        let mut row_locator_buf = String::with_capacity(32);
+        let mut cells_store: Vec<(usize, CellText<'static>)> = Vec::new();
+        let mut segs_store: Vec<LocatorSegment<'static>> = Vec::new();
+        let mut fields_store: Vec<RecordFieldV2<'static>> = Vec::new();
 
         for (table_idx, table_name) in tables_to_scan.iter().enumerate() {
             if sink.is_cancelled() {
@@ -236,29 +244,25 @@ impl ExtractorPlugin for SqliteExtractor {
                     break;
                 }
 
-                let row_locator = if rowid_alias.is_some() {
-                    match row.get_ref(0) {
-                        Ok(ValueRef::Integer(id)) => format!("rowid={id}"),
-                        _ => format!("row={row_index}"),
-                    }
-                } else {
-                    format!("row={row_index}")
-                };
-
-                let mut owned_cells: Vec<(usize, String)> = Vec::with_capacity(columns.len());
+                scratch_buf.clear();
+                let mut cells: Vec<(usize, CellText<'_>)> = recycle_vec(cells_store);
                 let mut row_bytes = 0u64;
-                for (i, _col_name) in columns.iter().enumerate() {
+                for i in 0..columns.len() {
                     let val_ref = row
                         .get_ref(i + col_offset)
                         .map_err(|err| SdkError::io(format!("SQLite cell read error: {err}")))?;
-                    if let Some(text) = format_sqlite_value(val_ref, self.config.max_cell_bytes) {
-                        let cell_len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+                    if let Some(cell_text) = append_sqlite_value(
+                        val_ref,
+                        self.config.max_cell_bytes,
+                        scratch_buf.as_mut_string(),
+                    ) {
+                        let cell_len = u64::try_from(cell_text.len()).unwrap_or(u64::MAX);
                         row_bytes = row_bytes.saturating_add(cell_len);
-                        owned_cells.push((i, text));
+                        cells.push((i, cell_text));
                     }
                 }
 
-                if !owned_cells.is_empty() {
+                if !cells.is_empty() {
                     cumulative_bytes = cumulative_bytes.saturating_add(row_bytes);
                     if cumulative_bytes > max_expanded {
                         return Err(SdkError::resource_limit(
@@ -266,34 +270,52 @@ impl ExtractorPlugin for SqliteExtractor {
                         ));
                     }
 
+                    row_locator_buf.clear();
+                    if rowid_alias.is_some()
+                        && let Ok(ValueRef::Integer(id)) = row.get_ref(0)
+                    {
+                        let _ = write!(row_locator_buf, "rowid={id}");
+                    } else {
+                        let _ = write!(row_locator_buf, "row={row_index}");
+                    }
+                    let row_locator = row_locator_buf.as_str();
+                    let scratch_str = scratch_buf.as_str();
+
                     // Strictly 1 logical row = 1 RecordBatch.
-                    let segs: Vec<LocatorSegment<'_>> = owned_cells
-                        .iter()
-                        .map(|(col_idx, text)| LocatorSegment::DbRecord {
+                    let mut segs: Vec<LocatorSegment<'_>> = recycle_vec(segs_store);
+                    for (col_idx, cell_text) in &cells {
+                        segs.push(LocatorSegment::DbRecord {
                             schema: Some("main"),
                             table: table_name.as_str(),
-                            row_locator: row_locator.as_str(),
+                            row_locator,
                             column: columns[*col_idx].as_str(),
-                            byte_range: Some((0, u64::try_from(text.len()).unwrap_or(u64::MAX))),
-                        })
-                        .collect();
+                            byte_range: Some((
+                                0,
+                                u64::try_from(cell_text.len()).unwrap_or(u64::MAX),
+                            )),
+                        });
+                    }
 
-                    let fields: Vec<RecordFieldV2<'_>> = owned_cells
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, (col_idx, text))| RecordFieldV2 {
+                    let mut fields: Vec<RecordFieldV2<'_>> = recycle_vec(fields_store);
+                    for (idx, (col_idx, cell_text)) in cells.iter().enumerate() {
+                        fields.push(RecordFieldV2 {
                             name: columns[*col_idx].as_str(),
-                            value: text.as_str(),
+                            value: cell_text.as_str(scratch_str),
                             locator_segments: &segs[idx..=idx],
                             offset_map: None,
-                        })
-                        .collect();
+                        });
+                    }
 
-                    sink.emit_record_batch_v2(&fields)?;
+                    let emit_res = sink.emit_record_batch_v2(&fields);
+                    fields_store = recycle_vec(fields);
+                    segs_store = recycle_vec(segs);
+                    emit_res?;
+
                     emitted_any = true;
                     pending_progress_bytes = pending_progress_bytes.saturating_add(row_bytes);
                 }
 
+                cells_store = recycle_vec(cells);
                 row_index = row_index.saturating_add(1);
                 if row_index % PROGRESS_INTERVAL_ROWS == 0 {
                     let done_tables = u64::try_from(table_idx).unwrap_or(u64::MAX);
@@ -532,8 +554,136 @@ fn quote_ident(ident: &str) -> String {
     out
 }
 
+struct ZeroizingScratch(String);
+
+impl ZeroizingScratch {
+    fn with_capacity(cap: usize) -> Self {
+        Self(String::with_capacity(cap))
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[inline]
+    fn as_mut_string(&mut self) -> &mut String {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingScratch {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        bytes.resize(bytes.capacity(), 0);
+        std::hint::black_box(bytes.as_mut_slice());
+    }
+}
+
+enum CellText<'a> {
+    Borrowed(&'a str),
+    Scratch { start: usize, end: usize },
+}
+
+impl<'a> CellText<'a> {
+    #[inline]
+    fn as_str(&self, scratch: &'a str) -> &'a str {
+        match *self {
+            Self::Borrowed(s) => s,
+            Self::Scratch { start, end } => &scratch[start..end],
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match *self {
+            Self::Borrowed(s) => s.len(),
+            Self::Scratch { start, end } => end - start,
+        }
+    }
+}
+
+#[inline]
+fn recycle_vec<T, U>(mut v: Vec<T>) -> Vec<U> {
+    v.clear();
+    v.into_iter().map(|_| unreachable!()).collect()
+}
+
+#[inline]
+fn truncate_utf8_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[inline]
+fn truncate_scratch_utf8(buf: &mut String, start: usize, max_bytes: usize) {
+    if buf.len() - start <= max_bytes {
+        return;
+    }
+    let mut end = start + max_bytes;
+    while end > start && !buf.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf.truncate(end);
+}
+
+fn append_sqlite_value<'a>(
+    val: ValueRef<'a>,
+    max_cell_bytes: usize,
+    scratch: &mut String,
+) -> Option<CellText<'a>> {
+    match val {
+        ValueRef::Null | ValueRef::Blob(_) => None,
+        ValueRef::Text(bytes) => match String::from_utf8_lossy(bytes) {
+            Cow::Borrowed(s) => {
+                let truncated = truncate_utf8_str(s, max_cell_bytes);
+                (!truncated.is_empty()).then_some(CellText::Borrowed(truncated))
+            }
+            Cow::Owned(lossy) => {
+                let truncated = truncate_utf8_str(&lossy, max_cell_bytes);
+                if truncated.is_empty() {
+                    None
+                } else {
+                    let start = scratch.len();
+                    scratch.push_str(truncated);
+                    Some(CellText::Scratch {
+                        start,
+                        end: scratch.len(),
+                    })
+                }
+            }
+        },
+        ValueRef::Integer(i) => {
+            let start = scratch.len();
+            let _ = write!(scratch, "{i}");
+            truncate_scratch_utf8(scratch, start, max_cell_bytes);
+            let end = scratch.len();
+            (end > start).then_some(CellText::Scratch { start, end })
+        }
+        ValueRef::Real(f) => {
+            let start = scratch.len();
+            let _ = write!(scratch, "{f}");
+            truncate_scratch_utf8(scratch, start, max_cell_bytes);
+            let end = scratch.len();
+            (end > start).then_some(CellText::Scratch { start, end })
+        }
+    }
+}
+
 fn format_sqlite_value(val: ValueRef<'_>, max_cell_bytes: usize) -> Option<String> {
-    let raw = match val {
+    let mut raw = match val {
         ValueRef::Null | ValueRef::Blob(_) => return None,
         ValueRef::Integer(i) => i.to_string(),
         ValueRef::Real(f) => f.to_string(),
@@ -549,7 +699,8 @@ fn format_sqlite_value(val: ValueRef<'_>, max_cell_bytes: usize) -> Option<Strin
     while end > 0 && !raw.is_char_boundary(end) {
         end -= 1;
     }
-    Some(raw[..end].to_owned())
+    raw.truncate(end);
+    Some(raw)
 }
 
 fn extract_db_record_segment<'a>(
@@ -1061,6 +1212,205 @@ mod tests {
                     .any(|f| f.table == "contacts" && f.value == "keep_scanning@example.com")
             }),
             "expected PII from contacts table after skipping broken virtual table"
+        );
+    }
+
+    #[test]
+    fn preserves_exact_sqlite_value_formatting_and_utf8_truncation() {
+        use rusqlite::types::ValueRef;
+
+        let emoji_tail = format!("x{}", "🌍".repeat(80)); // 1 + 320 B -> truncated at 256 B to 253 B
+        let invalid_utf8 = [b'a', 0xFF, b'b'];
+        let mut invalid_near_boundary = vec![b'z'; 255];
+        invalid_near_boundary.push(0xFF); // replacement char U+FFFD is 3 bytes -> 258 B -> truncated to 255 B
+
+        let samples: &[ValueRef<'_>] = &[
+            ValueRef::Null,
+            ValueRef::Blob(b"\x01\x02\x03"),
+            ValueRef::Integer(i64::MIN),
+            ValueRef::Integer(0),
+            ValueRef::Integer(i64::MAX),
+            ValueRef::Real(0.0),
+            ValueRef::Real(-0.0),
+            ValueRef::Real(1234.5678),
+            ValueRef::Real(f64::INFINITY),
+            ValueRef::Real(f64::NEG_INFINITY),
+            ValueRef::Text(b""),
+            ValueRef::Text(b"alice@example.com"),
+            ValueRef::Text(emoji_tail.as_bytes()),
+            ValueRef::Text(&invalid_utf8),
+            ValueRef::Text(&invalid_near_boundary),
+        ];
+
+        let mut scratch = String::new();
+        for &val in samples {
+            scratch.clear();
+            let expected = super::format_sqlite_value(val, 256);
+            let actual =
+                super::append_sqlite_value(val, 256, &mut scratch).map(|c| c.as_str(&scratch));
+            assert_eq!(actual, expected.as_deref(), "mismatch for {val:?}");
+        }
+    }
+
+    #[derive(Default)]
+    struct BenchSink {
+        rows: usize,
+        fields: usize,
+        bytes: usize,
+    }
+
+    impl ExtractorSinkOps for BenchSink {
+        fn emit_chunk(&mut self, _: &str, _: Option<u64>, _: Option<&str>) -> SdkResult<()> {
+            Ok(())
+        }
+        fn emit_chunk_v2(
+            &mut self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<&str>,
+            _: Option<&OffsetMap>,
+        ) -> SdkResult<()> {
+            Ok(())
+        }
+        fn push_locator(&mut self, _: LocatorSegment<'_>) -> SdkResult<()> {
+            Ok(())
+        }
+        fn push_locator_v2(&mut self, _: LocatorSegment<'_>) -> SdkResult<()> {
+            Ok(())
+        }
+        fn pop_locator(&mut self) {}
+        fn open_child_stream<'b>(
+            &'b mut self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<LocatorSegment<'_>>,
+        ) -> SdkResult<ChildStream<'b>> {
+            Err(SdkError::unsupported_dialect("not a container"))
+        }
+        fn open_child_stream_v2<'b>(
+            &'b mut self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<LocatorSegment<'_>>,
+            _: Option<&str>,
+        ) -> SdkResult<ChildStream<'b>> {
+            Err(SdkError::unsupported_dialect("not a container"))
+        }
+        fn emit_record_batch(&mut self, _: &[RecordField<'_>]) -> SdkResult<()> {
+            Ok(())
+        }
+        fn emit_record_batch_v2(&mut self, fields: &[RecordFieldV2<'_>]) -> SdkResult<()> {
+            let fields = std::hint::black_box(fields);
+            self.rows += 1;
+            self.fields += fields.len();
+            for f in fields {
+                self.bytes += f.value.len();
+            }
+            Ok(())
+        }
+        fn emit_progress(
+            &mut self,
+            _: u64,
+            _: Option<&str>,
+            _: u64,
+            _: Option<u64>,
+        ) -> SdkResult<()> {
+            Ok(())
+        }
+        fn skip(&mut self, _: u32) -> SdkResult<()> {
+            Ok(())
+        }
+        fn escalate(&mut self, _: u32, _: &str) -> SdkResult<()> {
+            Ok(())
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    #[ignore = "release throughput benchmark: cargo test --release -p ads-extractor-sqlite -- --ignored --nocapture"]
+    #[allow(clippy::cast_precision_loss)]
+    fn bench_sqlite_extract_150k_rows() {
+        use std::time::Instant;
+
+        const TOTAL_ROWS: usize = 150_000;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("bench.sqlite");
+        {
+            let mut conn = Connection::open(&db_path).expect("open bench sqlite");
+            conn.execute_batch(
+                "PRAGMA synchronous = OFF;
+                 PRAGMA journal_mode = MEMORY;
+                 CREATE TABLE customers (
+                     id INTEGER PRIMARY KEY,
+                     email TEXT NOT NULL,
+                     department TEXT,
+                     amount REAL NOT NULL,
+                     tier INTEGER NOT NULL
+                 );",
+            )
+            .expect("create schema");
+            let tx = conn.transaction().expect("begin tx");
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO customers (id, email, department, amount, tier) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .expect("prepare insert");
+                for i in 0..TOTAL_ROWS {
+                    let id = i64::try_from(i + 1).unwrap();
+                    let email = format!("employee.{:04}@corp.example.com", i % 1_000);
+                    let dept = (i % 10 != 0).then_some("engineering-platform-core");
+                    let amount = ((i % 1_000) as f64) * 1.25 + 10.5;
+                    let tier = i64::try_from(i % 5).unwrap();
+                    stmt.execute(rusqlite::params![id, email, dept, amount, tier])
+                        .expect("insert");
+                }
+            }
+            tx.commit().expect("commit");
+        }
+        let db_bytes = fs::read(&db_path).expect("read bench sqlite");
+
+        let host = make_host();
+        let plugin = SqliteExtractor::init(&host, &[]).expect("init");
+        let ctx = ExtractContext {
+            file_name: Some("bench.sqlite"),
+            extension: Some("sqlite"),
+            mime_hint: Some("application/vnd.sqlite3"),
+            read_plan: ReadPlan::Full,
+            limits: AntiBombLimits::default(),
+            max_cpu_threads: 1,
+            ocr_available: false,
+        };
+
+        let mut samples_secs = Vec::with_capacity(3);
+        for run in 0..4 {
+            let mut mem = MemSource::new(db_bytes.clone());
+            let mut source = ExtractorSource::new(&mut mem);
+            let mut bench_sink = BenchSink::default();
+            let mut sink = ExtractorSink::new(&mut bench_sink);
+
+            let t0 = Instant::now();
+            let out = plugin
+                .extract_stream_v2(&host, &mut source, &ctx, &mut sink)
+                .expect("extract");
+            let elapsed = t0.elapsed();
+            assert!(matches!(out, ExtractOutcome::Completed { .. }));
+            assert_eq!(bench_sink.rows, TOTAL_ROWS);
+            assert!(bench_sink.bytes > 0);
+            if run > 0 {
+                samples_secs.push(elapsed.as_secs_f64());
+            }
+        }
+        samples_secs.sort_by(f64::total_cmp);
+        let median_s = samples_secs[samples_secs.len() / 2];
+        let rows_per_sec = (TOTAL_ROWS as f64) / median_s;
+        println!(
+            "[bench] ads-extractor-sqlite: rows={TOTAL_ROWS}, median_ms={:.2}, rows_per_sec={rows_per_sec:.0}",
+            median_s * 1_000.0
         );
     }
 }
