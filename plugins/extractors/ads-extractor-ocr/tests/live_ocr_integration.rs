@@ -1335,3 +1335,73 @@ fn live_enable_cls_rotates_180_degree_text() {
         "expected 180-degree rotated text to be corrected by cls.onnx and recognized, got: {recognized:?}"
     );
 }
+
+#[test]
+#[ignore = "requires ADS_OCR_MODELS_DIR, ADS_ONNXRUNTIME_LIB_DIR, ADS_PDFIUM_LIB_DIR"]
+fn live_multiline_exact_width_micro_batch_preserves_reading_order() {
+    let extractor = init_extractor(b"{}");
+    let host = HostContext::empty();
+
+    // Mix repeated equal-length numeric rows (which frequently produce identical `tensor_w`
+    // micro-batches) with shorter/longer header and email rows, and verify reading order.
+    let img = render_text_lines_image(
+        &[
+            "HEADER 100",
+            "500100732259",
+            "770708389311",
+            "alice@example.com",
+            "123456789012",
+            "987654321098",
+        ],
+        6,
+        48,
+    );
+    let png_bytes = encode_image(&img, ImageFormat::Png);
+
+    let mut src_ops = MemSource::new(png_bytes);
+    let mut src = ExtractorSource::new(&mut src_ops);
+    let mut sink_ops = RecordingSink::default();
+    let mut sink = ExtractorSink::new(&mut sink_ops);
+    let ctx = default_ctx(
+        Some("table.png"),
+        Some("png"),
+        Some("image/png"),
+        ReadPlan::Full,
+    );
+
+    let outcome = extractor
+        .extract_stream_v2(&host, &mut src, &ctx, &mut sink)
+        .expect("extract multiline PNG");
+    assert_eq!(
+        outcome,
+        ExtractOutcome::Completed {
+            estimated: false,
+            encoding: Some(String::from("utf-8")),
+            detected_format: Some(String::from("png")),
+        }
+    );
+
+    let recognized = sink_ops.all_text();
+    let p1 = recognized.find("500100732259").unwrap_or_else(|| {
+        panic!("missing 500100732259 in {recognized:?}");
+    });
+    let p2 = recognized.find("770708389311").unwrap_or_else(|| {
+        panic!("missing 770708389311 in {recognized:?}");
+    });
+    let p_email = recognized
+        .to_ascii_lowercase()
+        .find("alice@example.com")
+        .unwrap_or_else(|| {
+            panic!("missing alice@example.com in {recognized:?}");
+        });
+    let p3 = recognized.find("123456789012").unwrap_or_else(|| {
+        panic!("missing 123456789012 in {recognized:?}");
+    });
+    let p4 = recognized.find("987654321098").unwrap_or_else(|| {
+        panic!("missing 987654321098 in {recognized:?}");
+    });
+    assert!(
+        p1 < p2 && p2 < p_email && p_email < p3 && p3 < p4,
+        "expected strict top-to-bottom reading order across micro-batched lines, got:\n{recognized}"
+    );
+}

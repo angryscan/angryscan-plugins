@@ -8,8 +8,8 @@ use ads_plugin_sdk::{
     ReadPlan, ResolvedLocatorText, SdkError, SdkResult,
 };
 use image::{DynamicImage, ImageFormat, ImageReader, Limits as ImageLimits, Rgb, RgbImage};
-use tiff::ColorType;
 use tiff::decoder::{Decoder as TiffDecoder, DecodingResult, Limits as TiffLimits};
+use tiff::{ColorType, TiffError, TiffFormatError};
 
 use crate::config::OcrConfig;
 use crate::ocr::OcrPipeline;
@@ -17,6 +17,8 @@ use crate::probe::OcrFormat;
 
 const READ_CHUNK_SIZE: usize = 256 * 1024;
 const TEXT_EMIT_CHUNK_BYTES: usize = 128 * 1024;
+
+type ByteSliceTiffDecoder<'a> = TiffDecoder<Cursor<&'a [u8]>>;
 
 /// Result of pre-allocation dimension checks against `min_image_dim` and `max_image_pixels`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,11 +274,11 @@ pub fn decode_single_raster_checked(
     Ok(Some(dynamic_image_to_rgb8_on_white(&dynamic)))
 }
 
-fn count_tiff_pages(
+fn open_tiff_and_count_pages(
     bytes: &[u8],
     max_pages: usize,
     limits: TiffLimits,
-) -> SdkResult<(usize, bool)> {
+) -> SdkResult<(ByteSliceTiffDecoder<'_>, usize, bool)> {
     let mut decoder = TiffDecoder::new(Cursor::new(bytes))
         .map_err(|err| map_tiff_error("failed to open TIFF decoder", &err))?
         .with_limits(limits);
@@ -289,7 +291,7 @@ fn count_tiff_pages(
         count += 1;
     }
     let truncated = decoder.more_images();
-    Ok((count, truncated))
+    Ok((decoder, count, truncated))
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -502,6 +504,34 @@ fn decode_current_tiff_page_checked(
     Ok(Some(rgb))
 }
 
+/// Seeks directly to 0-based `page_idx` in a TIFF byte buffer via `Decoder::seek_to_image`,
+/// enforces `cfg.max_pages` and pre-allocation anti-bomb dimension limits, and decodes the page.
+///
+/// Returns `Ok(None)` when `page_idx >= cfg.max_pages`, when `page_idx` is out of bounds for the
+/// TIFF IFD chain (`ImageFileDirectoryNotFound`), or when the page is skipped by `min_image_dim`.
+pub fn decode_tiff_page_at(
+    bytes: &[u8],
+    page_idx: usize,
+    cfg: &OcrConfig,
+) -> SdkResult<Option<RgbImage>> {
+    if page_idx >= cfg.max_pages {
+        return Ok(None);
+    }
+    let limits = build_tiff_limits(cfg.max_image_pixels);
+    let mut decoder = TiffDecoder::new(Cursor::new(bytes))
+        .map_err(|err| map_tiff_error("failed to open TIFF for reveal", &err))?
+        .with_limits(limits);
+
+    match decoder.seek_to_image(page_idx) {
+        Ok(()) => decode_current_tiff_page_checked(&mut decoder, page_idx, cfg),
+        Err(TiffError::FormatError(TiffFormatError::ImageFileDirectoryNotFound)) => Ok(None),
+        Err(err) => Err(map_tiff_error(
+            &format!("failed to seek to TIFF page {}", page_idx + 1),
+            &err,
+        )),
+    }
+}
+
 pub(crate) fn decode_tiff_page_checked(
     decoder: &mut TiffDecoder<Cursor<&[u8]>>,
     page_idx: usize,
@@ -594,15 +624,11 @@ where
     F: Fn() -> SdkResult<Arc<OcrPipeline>>,
 {
     let limits = build_tiff_limits(cfg.max_image_pixels);
-    let (capped_pages, truncated_by_max_pages) =
-        count_tiff_pages(bytes, cfg.max_pages, limits.clone())?;
+    let (mut decoder, capped_pages, truncated_by_max_pages) =
+        open_tiff_and_count_pages(bytes, cfg.max_pages, limits)?;
     let selected_indices = select_page_indices(capped_pages, ctx.read_plan);
     let estimated = truncated_by_max_pages || selected_indices.len() < capped_pages;
     let total_pages_u64 = u64::try_from(capped_pages).unwrap_or(u64::MAX);
-
-    let mut decoder = TiffDecoder::new(Cursor::new(bytes))
-        .map_err(|err| map_tiff_error("failed to open TIFF decoder", &err))?
-        .with_limits(limits);
 
     let mut cumulative_text_bytes = 0u64;
     let mut emitted_any_text = false;
@@ -672,22 +698,7 @@ where
 
     let rgb_opt = if fmt == OcrFormat::Tiff {
         let page_idx = usize::try_from(page_1_based - 1).unwrap_or(usize::MAX);
-        if page_idx >= cfg.max_pages {
-            return Ok(None);
-        }
-        let limits = build_tiff_limits(cfg.max_image_pixels);
-        let mut decoder = TiffDecoder::new(Cursor::new(bytes))
-            .map_err(|err| map_tiff_error("failed to open TIFF for reveal", &err))?
-            .with_limits(limits);
-        for _ in 0..page_idx {
-            if !decoder.more_images() {
-                return Ok(None);
-            }
-            decoder
-                .next_image()
-                .map_err(|err| map_tiff_error("failed to advance TIFF IFD for reveal", &err))?;
-        }
-        decode_current_tiff_page_checked(&mut decoder, page_idx, cfg)?
+        decode_tiff_page_at(bytes, page_idx, cfg)?
     } else {
         if page_1_based != 1 {
             return Ok(None);
@@ -710,4 +721,186 @@ where
         format: Some(fmt.as_str().to_owned()),
         ..ResolvedLocatorText::default()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use ads_plugin_sdk::ADS_ERR_RESOURCE_LIMIT;
+    use image::{Rgb, RgbImage};
+    use tiff::decoder::Decoder as TiffDecoder;
+    use tiff::encoder::TiffEncoder;
+    use tiff::encoder::colortype::RGB8;
+
+    use super::{decode_tiff_page_at, decode_tiff_page_checked, resolve_raster_locator};
+    use crate::config::OcrConfig;
+    use crate::probe::OcrFormat;
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn build_distinct_multipage_tiff(
+        page_count: usize,
+        width: u32,
+        height: u32,
+    ) -> (Vec<u8>, Vec<RgbImage>) {
+        let mut expected_pages = Vec::with_capacity(page_count);
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut buf).expect("create TIFF encoder");
+            for idx in 0..page_count {
+                let mut img = RgbImage::new(width, height);
+                for (x, y, px) in img.enumerate_pixels_mut() {
+                    let r = ((idx * 37 + x as usize) & 0xFF) as u8;
+                    let g = ((idx * 53 + y as usize) & 0xFF) as u8;
+                    let b = ((240usize.wrapping_sub(idx * 29)) & 0xFF) as u8;
+                    *px = Rgb([r, g, b]);
+                }
+                let mut img_enc = encoder
+                    .new_image::<RGB8>(width, height)
+                    .expect("new TIFF image IFD");
+                img_enc.rows_per_strip(8).expect("set rows_per_strip");
+                img_enc
+                    .write_data(img.as_raw())
+                    .expect("write TIFF page data");
+                expected_pages.push(img);
+            }
+        }
+        (buf.into_inner(), expected_pages)
+    }
+
+    fn append_gray8_ifd(
+        buf: &mut Vec<u8>,
+        width: u32,
+        height: u32,
+        strip_offset: u32,
+        strip_len: u32,
+        next_ifd_offset: u32,
+    ) {
+        let entries: [(u16, u16, u32, u32); 7] = [
+            (256, 4, 1, width),
+            (257, 4, 1, height),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, strip_offset),
+            (279, 4, 1, strip_len),
+        ];
+        #[allow(clippy::cast_possible_truncation)]
+        let entry_count = entries.len() as u16;
+        buf.extend_from_slice(&entry_count.to_le_bytes());
+        for (tag, typ, count, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&next_ifd_offset.to_le_bytes());
+    }
+
+    /// Builds a 3-page little-endian TIFF:
+    /// - page 0: valid 64x64 grayscale
+    /// - page 1: small 16x16 grayscale (`< min_image_dim = 64`)
+    /// - page 2: forged 20000x20000 decompression bomb (`> max_image_pixels`)
+    fn build_three_page_mixed_bomb_tiff() -> Vec<u8> {
+        // Each 7-entry IFD is 2 + 7*12 + 4 = 90 bytes:
+        // Header: 0..8 -> IFD0 at 8..98 -> IFD1 at 98..188 -> IFD2 at 188..278 -> pixel strips at 300..
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+
+        let p0_off = 300u32;
+        let p0_len = 64u32 * 64u32;
+        let p1_off = p0_off + p0_len;
+        let p1_len = 16u32 * 16u32;
+        let p2_off = p1_off + p1_len;
+
+        append_gray8_ifd(&mut out, 64, 64, p0_off, p0_len, 98);
+        assert_eq!(out.len(), 98);
+        append_gray8_ifd(&mut out, 16, 16, p1_off, p1_len, 188);
+        assert_eq!(out.len(), 188);
+        append_gray8_ifd(&mut out, 20_000, 20_000, p2_off, 1, 0);
+        assert_eq!(out.len(), 278);
+
+        out.resize(p0_off as usize, 0);
+        out.extend(std::iter::repeat_n(180u8, p0_len as usize));
+        out.extend(std::iter::repeat_n(90u8, p1_len as usize));
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn decode_tiff_page_at_seeks_page_0_middle_last_and_handles_out_of_bounds() {
+        let (tiff_bytes, expected) = build_distinct_multipage_tiff(7, 64, 64);
+        let cfg = OcrConfig::default();
+
+        // Page 0 (first), page 3 (middle), page 6 (last)
+        for target_idx in [0usize, 3, 6] {
+            let decoded = decode_tiff_page_at(&tiff_bytes, target_idx, &cfg)
+                .unwrap_or_else(|err| panic!("decode page {target_idx} failed: {err}"))
+                .unwrap_or_else(|| panic!("page {target_idx} must not be skipped"));
+            assert_eq!(
+                decoded.as_raw(),
+                expected[target_idx].as_raw(),
+                "exact pixel mismatch on seeked TIFF page {target_idx}"
+            );
+        }
+
+        // Backward & non-monotonic seeks on a single TiffDecoder (`6 -> 3 -> 0`) + OOB error check
+        let mut decoder =
+            TiffDecoder::new(Cursor::new(tiff_bytes.as_slice())).expect("open multipage TIFF");
+        for &idx in &[6usize, 3, 0] {
+            let img = decode_tiff_page_checked(&mut decoder, idx, &cfg)
+                .expect("seek valid page")
+                .expect("64x64 >= min_image_dim");
+            assert_eq!(img.as_raw(), expected[idx].as_raw());
+        }
+        assert!(
+            decode_tiff_page_checked(&mut decoder, 7, &cfg).is_err(),
+            "decode_tiff_page_checked must return Err when page_idx == total_pages"
+        );
+
+        // Out-of-bounds `page_idx >= total_pages` (7 and 99, both < cfg.max_pages = 500) -> Ok(None)
+        assert_eq!(decode_tiff_page_at(&tiff_bytes, 7, &cfg).unwrap(), None);
+        assert_eq!(decode_tiff_page_at(&tiff_bytes, 99, &cfg).unwrap(), None);
+
+        // `resolve_raster_locator` 1-based out-of-bounds (page 8 on 7-page TIFF) -> Ok(None) without loading OCR
+        let oob_reveal = resolve_raster_locator(&tiff_bytes, OcrFormat::Tiff, 8, &cfg, || {
+            panic!("OCR must not initialize when seeking past TIFF total_pages")
+        })
+        .expect("out-of-bounds reveal must return Ok(None)");
+        assert!(oob_reveal.is_none());
+    }
+
+    #[test]
+    fn decode_tiff_page_at_enforces_min_dim_and_anti_bomb_on_seeked_nonzero_pages() {
+        let tiff_bytes = build_three_page_mixed_bomb_tiff();
+        let cfg = OcrConfig::default();
+
+        // Page 0 (64x64) -> decoded cleanly
+        let p0 = decode_tiff_page_at(&tiff_bytes, 0, &cfg)
+            .expect("page 0 valid")
+            .expect("page 0 should decode");
+        assert_eq!(p0.dimensions(), (64, 64));
+        assert_eq!(*p0.get_pixel(0, 0), Rgb([180, 180, 180]));
+
+        // Page 1 (16x16 < min_image_dim=64) -> skipped (`Ok(None)`)
+        assert_eq!(decode_tiff_page_at(&tiff_bytes, 1, &cfg).unwrap(), None);
+        let skip_reveal = resolve_raster_locator(&tiff_bytes, OcrFormat::Tiff, 2, &cfg, || {
+            panic!("OCR must not initialize for small seeked page")
+        })
+        .expect("small seeked page should return Ok(None)");
+        assert!(skip_reveal.is_none());
+
+        // Page 2 (20000x20000 > max_image_pixels) -> rejected before pixel allocation!
+        let err = decode_tiff_page_at(&tiff_bytes, 2, &cfg)
+            .expect_err("forged bomb on seeked page 2 must fail");
+        assert_eq!(err.status(), ADS_ERR_RESOURCE_LIMIT);
+
+        let rev_err = resolve_raster_locator(&tiff_bytes, OcrFormat::Tiff, 3, &cfg, || {
+            panic!("OCR must not initialize for bomb page")
+        })
+        .expect_err("reveal on seeked bomb page 3 (1-based) must propagate resource limit error");
+        assert_eq!(rev_err.status(), ADS_ERR_RESOURCE_LIMIT);
+    }
 }

@@ -1,14 +1,17 @@
 //! Pure-Rust `PaddleOCR` ONNX pipeline (`PP-OCRv5_mobile_det`, optional `cls`, `eslav_PP-OCRv5_mobile_rec`).
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
+use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ads_plugin_sdk::{SdkError, SdkResult};
-use image::RgbImage;
 use image::imageops::{FilterType, crop_imm, resize, rotate180};
+use image::{GenericImageView, Rgb, RgbImage};
+#[cfg(test)]
 use ndarray::Array4;
 use ort::environment::Environment;
 use ort::session::Session;
@@ -36,11 +39,92 @@ pub const REC_MIN_WIDTH: u32 = 32;
 pub const REC_MAX_WIDTH: u32 = 1280;
 /// Maximum number of detected text box candidates retained per page before reading-order sort.
 pub const MAX_DET_CANDIDATES: usize = 1_000;
+/// Maximum recognition micro-batch size for dynamic-batch ONNX recognition models.
+pub const MAX_REC_MICRO_BATCH: usize = 8;
 
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const MIN_BOX_DIM_PX: u32 = 3;
 const CROP_CANCEL_CHECK_INTERVAL: usize = 8;
+/// Maximum total horizontal pixels (`batch_size * tensor_w`) per recognition micro-batch,
+/// keeping per-batch input tensors L2/L3-cache friendly (`<= 884 KiB`).
+const MAX_REC_BATCH_WIDTH_BUDGET: usize = 1_536;
+/// Maximum `f32` capacity retained across pages in the detector normalization scratch buffer
+/// (`3 * 1024 * 1024` floats = `12 MiB`, covering default `960x960` without reallocation).
+const MAX_RETAINED_DET_FLOATS: usize = 3 * 1024 * 1024;
+
+const fn build_norm_lut(mean: f32, std: f32) -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        #[allow(clippy::cast_precision_loss)]
+        let v = i as f32;
+        lut[i] = (v / 255.0 - mean) / std;
+        i += 1;
+    }
+    lut
+}
+
+const IMAGENET_NORM_LUTS: [[f32; 256]; 3] = [
+    build_norm_lut(IMAGENET_MEAN[0], IMAGENET_STD[0]),
+    build_norm_lut(IMAGENET_MEAN[1], IMAGENET_STD[1]),
+    build_norm_lut(IMAGENET_MEAN[2], IMAGENET_STD[2]),
+];
+const REC_NORM_LUT: [f32; 256] = build_norm_lut(0.5, 0.5);
+
+/// Reusable `f32` tensor buffer that zeroizes its entire allocated capacity on clear or drop so
+/// normalized image/crop pixels never linger in heap memory.
+pub(crate) struct ZeroizingF32Buf(Vec<f32>);
+
+impl fmt::Debug for ZeroizingF32Buf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZeroizingF32Buf")
+            .field("len", &self.0.len())
+            .field("capacity", &self.0.capacity())
+            .finish()
+    }
+}
+
+impl ZeroizingF32Buf {
+    pub(crate) const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    pub(crate) fn as_vec_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.0
+    }
+
+    pub(crate) fn as_slice(&self) -> &[f32] {
+        &self.0
+    }
+
+    pub(crate) fn zeroize_all(&mut self) {
+        let cap = self.0.capacity();
+        if cap > 0 {
+            self.0.fill(0.0);
+            self.0.resize(cap, 0.0);
+            black_box(self.0.as_mut_slice());
+            self.0.clear();
+        }
+    }
+
+    fn zeroize_and_trim(&mut self, max_retained_floats: usize) {
+        self.zeroize_all();
+        if self.0.capacity() > max_retained_floats {
+            self.0 = Vec::new();
+        }
+    }
+}
+
+impl Drop for ZeroizingF32Buf {
+    fn drop(&mut self) {
+        self.zeroize_all();
+    }
+}
 
 /// Process-wide ORT environment cache keyed by canonicalized `libonnxruntime` path.
 static ORT_ENV_STATE: Mutex<Option<(PathBuf, Environment)>> = Mutex::new(None);
@@ -79,13 +163,25 @@ impl TextBox {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecCropPlan {
+    orig_idx: usize,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    target_w: u32,
+    tensor_w: usize,
+}
+
 /// Lazily initialized `PaddleOCR` ONNX inference pipeline.
 pub struct OcrPipeline {
-    det_session: Mutex<Session>,
+    det_session: Mutex<(Session, ZeroizingF32Buf)>,
     det_input_name: String,
-    cls_session: Option<(Mutex<Session>, String)>,
+    cls_session: Option<(Mutex<(Session, ZeroizingF32Buf)>, String)>,
     rec_session: Mutex<Session>,
     rec_input_name: String,
+    rec_batch_cap: usize,
     dict: Vec<String>,
     det_max_side_len: u32,
     rec_score_thresh: f32,
@@ -97,6 +193,7 @@ impl fmt::Debug for OcrPipeline {
             .field("det_input_name", &self.det_input_name)
             .field("cls_enabled", &self.cls_session.is_some())
             .field("rec_input_name", &self.rec_input_name)
+            .field("rec_batch_cap", &self.rec_batch_cap)
             .field("dict_len", &self.dict.len())
             .field("det_max_side_len", &self.det_max_side_len)
             .field("rec_score_thresh", &self.rec_score_thresh)
@@ -135,20 +232,22 @@ impl OcrPipeline {
         let cls_session = if cfg.enable_cls {
             let sess = build_ocr_cpu_session(&env, &artifacts.cls_model_path, threads)?;
             let name = first_input_name(&sess, "x");
-            Some((Mutex::new(sess), name))
+            Some((Mutex::new((sess, ZeroizingF32Buf::new())), name))
         } else {
             None
         };
 
         let rec_session = build_ocr_cpu_session(&env, &artifacts.rec_model_path, threads)?;
         let rec_input_name = first_input_name(&rec_session, "x");
+        let rec_batch_cap = detect_rec_batch_cap(&rec_session);
 
         Ok(Self {
-            det_session: Mutex::new(det_session),
+            det_session: Mutex::new((det_session, ZeroizingF32Buf::new())),
             det_input_name,
             cls_session,
             rec_session: Mutex::new(rec_session),
             rec_input_name,
+            rec_batch_cap,
             dict,
             det_max_side_len: cfg.det_max_side_len,
             rec_score_thresh: cfg.rec_score_thresh,
@@ -174,90 +273,146 @@ impl OcrPipeline {
             return Ok(String::new());
         }
 
-        let mut lines = Vec::with_capacity(boxes.len());
-        for (idx, bbox) in boxes.iter().enumerate() {
-            if idx % CROP_CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
-                return Err(SdkError::cancelled("OCR extraction cancelled"));
-            }
-
-            let mut crop = crop_rgb(img, *bbox);
-            if crop.width() == 0 || crop.height() == 0 {
-                continue;
-            }
-
-            if self.cls_session.is_some() && self.is_upside_down(&crop)? {
-                crop = rotate180(&crop);
-            }
-
-            if let Some((line, _score)) = self.recognize_crop(&crop)? {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    lines.push(trimmed.to_owned());
-                }
-            }
+        let mut plans = build_rec_crop_plans(&boxes, img.width(), img.height());
+        if plans.is_empty() {
+            return Ok(String::new());
         }
 
+        // Group identical-width (`tensor_w`) crops into bounded micro-batches when the recognition
+        // model declares a dynamic batch axis (`rec_batch_cap > 1`). We intentionally avoid
+        // right-padding unequal widths together because `eslav_PP-OCRv5_mobile_rec` includes
+        // unmasked SVTR global self-attention and SE GlobalAveragePool layers where right-padding
+        // shifts CTC confidences and token predictions.
+        if self.rec_batch_cap > 1 && plans.len() > 1 {
+            plans.sort_by_key(|p| p.tensor_w);
+        }
+
+        let h = REC_IMAGE_HEIGHT as usize;
+        let max_batch_floats = max_rec_batch_floats(&plans, self.rec_batch_cap);
+        let mut tensor_buf = ZeroizingF32Buf::with_capacity(max_batch_floats);
+        let mut recognized_by_idx: Vec<Option<String>> = vec![None; boxes.len()];
+        let mut prepared_crops = 0usize;
+
+        let mut cursor = 0usize;
+        while cursor < plans.len() {
+            let tensor_w = plans[cursor].tensor_w;
+            let mut run_end = cursor + 1;
+            if self.rec_batch_cap > 1 {
+                while run_end < plans.len() && plans[run_end].tensor_w == tensor_w {
+                    run_end += 1;
+                }
+            }
+            let chunk_cap = effective_rec_batch_size(tensor_w, self.rec_batch_cap);
+
+            for chunk in plans[cursor..run_end].chunks(chunk_cap) {
+                let batch_size = chunk.len();
+                let single_elems = 3 * h * tensor_w;
+                let batch_elems = batch_size * single_elems;
+                tensor_buf.as_vec_mut().resize(batch_elems, 0.0);
+
+                for (slot, plan) in chunk.iter().enumerate() {
+                    if prepared_crops % CROP_CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
+                        return Err(SdkError::cancelled("OCR extraction cancelled"));
+                    }
+                    prepared_crops += 1;
+
+                    let slot_dst = &mut tensor_buf.as_vec_mut()
+                        [slot * single_elems..(slot + 1) * single_elems];
+                    let view = crop_imm(img, plan.x0, plan.y0, plan.w, plan.h);
+                    if self.cls_session.is_some() {
+                        let mut crop = view.to_image();
+                        if self.is_upside_down(&crop)? {
+                            crop = rotate180(&crop);
+                        }
+                        write_rec_crop_chw(&crop, plan.target_w, plan.tensor_w, slot_dst);
+                    } else {
+                        write_rec_crop_chw(&*view, plan.target_w, plan.tensor_w, slot_dst);
+                    }
+                }
+
+                self.run_rec_micro_batch(
+                    chunk,
+                    tensor_w,
+                    &tensor_buf.as_slice()[..batch_elems],
+                    &mut recognized_by_idx,
+                )?;
+            }
+
+            cursor = run_end;
+        }
+
+        let lines: Vec<String> = recognized_by_idx.into_iter().flatten().collect();
         Ok(lines.join("\n"))
     }
 
     fn detect_boxes(&self, img: &RgbImage) -> SdkResult<Vec<TextBox>> {
-        let input_tensor = preprocess_det(img, self.det_max_side_len);
-        let mut session = self
+        let mut det_guard = self
             .det_session
             .lock()
             .map_err(|_| SdkError::io("det ORT session mutex poisoned"))?;
+        let (session, det_buf) = &mut *det_guard;
+        let (h, w) = preprocess_det_into(img, self.det_max_side_len, det_buf.as_vec_mut());
+        let total_len = 3 * h * w;
 
-        let tensor_ref = TensorRef::from_array_view(&input_tensor)
+        let result = (|| -> SdkResult<Vec<TextBox>> {
+            let tensor_ref = TensorRef::from_array_view((
+                [1usize, 3, h, w],
+                &det_buf.as_slice()[..total_len],
+            ))
             .map_err(|err| SdkError::io(format!("failed to wrap det input tensor: {err}")))?;
-        let inputs = ort::inputs![self.det_input_name.as_str() => tensor_ref];
-        let outputs = session
-            .run(inputs)
-            .map_err(|err| SdkError::io(format!("det ORT inference failed: {err}")))?;
+            let inputs = ort::inputs![self.det_input_name.as_str() => tensor_ref];
+            let outputs = session
+                .run(inputs)
+                .map_err(|err| SdkError::io(format!("det ORT inference failed: {err}")))?;
 
-        if outputs.len() == 0 {
-            return Err(SdkError::io("det ORT session returned 0 outputs"));
-        }
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|err| SdkError::io(format!("failed to extract det output tensor: {err}")))?;
+            if outputs.len() == 0 {
+                return Err(SdkError::io("det ORT session returned 0 outputs"));
+            }
+            let (shape, data) = outputs[0].try_extract_tensor::<f32>().map_err(|err| {
+                SdkError::io(format!("failed to extract det output tensor: {err}"))
+            })?;
 
-        let (map_h, map_w) = match shape.len() {
-            4 => (
-                usize::try_from(shape[2]).unwrap_or(0),
-                usize::try_from(shape[3]).unwrap_or(0),
-            ),
-            3 => (
-                usize::try_from(shape[1]).unwrap_or(0),
-                usize::try_from(shape[2]).unwrap_or(0),
-            ),
-            2 => (
-                usize::try_from(shape[0]).unwrap_or(0),
-                usize::try_from(shape[1]).unwrap_or(0),
-            ),
-            rank => {
+            let (map_h, map_w) = match shape.len() {
+                4 => (
+                    usize::try_from(shape[2]).unwrap_or(0),
+                    usize::try_from(shape[3]).unwrap_or(0),
+                ),
+                3 => (
+                    usize::try_from(shape[1]).unwrap_or(0),
+                    usize::try_from(shape[2]).unwrap_or(0),
+                ),
+                2 => (
+                    usize::try_from(shape[0]).unwrap_or(0),
+                    usize::try_from(shape[1]).unwrap_or(0),
+                ),
+                rank => {
+                    return Err(SdkError::io(format!(
+                        "unexpected det output rank {rank}, expected 2, 3, or 4"
+                    )));
+                }
+            };
+
+            let expected = map_h
+                .checked_mul(map_w)
+                .ok_or_else(|| SdkError::io("det probability map dimensions overflow"))?;
+            if expected == 0 || data.len() < expected {
                 return Err(SdkError::io(format!(
-                    "unexpected det output rank {rank}, expected 2, 3, or 4"
+                    "det output buffer too short: {} < {expected} ({map_h}x{map_w})",
+                    data.len()
                 )));
             }
-        };
 
-        let expected = map_h
-            .checked_mul(map_w)
-            .ok_or_else(|| SdkError::io("det probability map dimensions overflow"))?;
-        if expected == 0 || data.len() < expected {
-            return Err(SdkError::io(format!(
-                "det output buffer too short: {} < {expected} ({map_h}x{map_w})",
-                data.len()
-            )));
-        }
+            Ok(dbnet_postprocess(
+                &data[..expected],
+                map_w,
+                map_h,
+                img.width(),
+                img.height(),
+            ))
+        })();
 
-        Ok(dbnet_postprocess(
-            &data[..expected],
-            map_w,
-            map_h,
-            img.width(),
-            img.height(),
-        ))
+        det_buf.zeroize_and_trim(MAX_RETAINED_DET_FLOATS);
+        result
     }
 
     fn is_upside_down(&self, crop: &RgbImage) -> SdkResult<bool> {
@@ -265,40 +420,59 @@ impl OcrPipeline {
             return Ok(false);
         };
 
-        let input_tensor = preprocess_cls(crop);
-        let mut session = cls_mutex
+        let mut cls_guard = cls_mutex
             .lock()
             .map_err(|_| SdkError::io("cls ORT session mutex poisoned"))?;
+        let (session, cls_buf) = &mut *cls_guard;
+        let h = CLS_INPUT_HEIGHT as usize;
+        let w = CLS_INPUT_WIDTH as usize;
+        let total_len = 3 * h * w;
+        preprocess_cls_into(crop, cls_buf.as_vec_mut());
 
-        let tensor_ref = TensorRef::from_array_view(&input_tensor)
+        let result = (|| -> SdkResult<bool> {
+            let tensor_ref = TensorRef::from_array_view((
+                [1usize, 3, h, w],
+                &cls_buf.as_slice()[..total_len],
+            ))
             .map_err(|err| SdkError::io(format!("failed to wrap cls input tensor: {err}")))?;
-        let inputs = ort::inputs![cls_input_name.as_str() => tensor_ref];
-        let outputs = session
-            .run(inputs)
-            .map_err(|err| SdkError::io(format!("cls ORT inference failed: {err}")))?;
+            let inputs = ort::inputs![cls_input_name.as_str() => tensor_ref];
+            let outputs = session
+                .run(inputs)
+                .map_err(|err| SdkError::io(format!("cls ORT inference failed: {err}")))?;
 
-        if outputs.len() == 0 {
-            return Err(SdkError::io("cls ORT session returned 0 outputs"));
-        }
-        let (_shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|err| SdkError::io(format!("failed to extract cls output tensor: {err}")))?;
+            if outputs.len() == 0 {
+                return Err(SdkError::io("cls ORT session returned 0 outputs"));
+            }
+            let (_shape, data) = outputs[0].try_extract_tensor::<f32>().map_err(|err| {
+                SdkError::io(format!("failed to extract cls output tensor: {err}"))
+            })?;
 
-        if data.len() < 2 {
-            return Ok(false);
-        }
-        let prob_180 = class_probability(&data[..2], 1);
-        Ok(prob_180 >= CLS_THRESH)
+            if data.len() < 2 {
+                return Ok(false);
+            }
+            let prob_180 = class_probability(&data[..2], 1);
+            Ok(prob_180 >= CLS_THRESH)
+        })();
+
+        cls_buf.zeroize_all();
+        result
     }
 
-    fn recognize_crop(&self, crop: &RgbImage) -> SdkResult<Option<(String, f32)>> {
-        let input_tensor = preprocess_rec(crop);
+    fn run_rec_micro_batch(
+        &self,
+        chunk: &[RecCropPlan],
+        tensor_w: usize,
+        batch_data: &[f32],
+        recognized_by_idx: &mut [Option<String>],
+    ) -> SdkResult<()> {
+        let batch_size = chunk.len();
+        let h = REC_IMAGE_HEIGHT as usize;
         let mut session = self
             .rec_session
             .lock()
             .map_err(|_| SdkError::io("rec ORT session mutex poisoned"))?;
 
-        let tensor_ref = TensorRef::from_array_view(&input_tensor)
+        let tensor_ref = TensorRef::from_array_view(([batch_size, 3, h, tensor_w], batch_data))
             .map_err(|err| SdkError::io(format!("failed to wrap rec input tensor: {err}")))?;
         let inputs = ort::inputs![self.rec_input_name.as_str() => tensor_ref];
         let outputs = session
@@ -313,39 +487,135 @@ impl OcrPipeline {
             .map_err(|err| SdkError::io(format!("failed to extract rec output tensor: {err}")))?;
 
         let (time_steps, num_classes) = match shape.len() {
-            3 => (
-                usize::try_from(shape[1]).unwrap_or(0),
-                usize::try_from(shape[2]).unwrap_or(0),
-            ),
-            2 => (
+            3 => {
+                let out_batch = usize::try_from(shape[0]).unwrap_or(0);
+                if out_batch != batch_size {
+                    return Err(SdkError::io(format!(
+                        "rec output batch mismatch: got {out_batch}, expected {batch_size}"
+                    )));
+                }
+                (
+                    usize::try_from(shape[1]).unwrap_or(0),
+                    usize::try_from(shape[2]).unwrap_or(0),
+                )
+            }
+            2 if batch_size == 1 => (
                 usize::try_from(shape[0]).unwrap_or(0),
                 usize::try_from(shape[1]).unwrap_or(0),
             ),
             rank => {
                 return Err(SdkError::io(format!(
-                    "unexpected rec output rank {rank}, expected 2 or 3"
+                    "unexpected rec output rank {rank} for batch_size={batch_size}"
                 )));
             }
         };
 
-        let expected = time_steps
+        let per_item = time_steps
             .checked_mul(num_classes)
             .ok_or_else(|| SdkError::io("rec logits dimensions overflow"))?;
-        if expected == 0 || data.len() < expected {
+        let expected = batch_size
+            .checked_mul(per_item)
+            .ok_or_else(|| SdkError::io("rec batch logits dimensions overflow"))?;
+        if per_item == 0 || data.len() < expected {
             return Err(SdkError::io(format!(
-                "rec output buffer too short: {} < {expected} ({time_steps}x{num_classes})",
+                "rec output buffer too short: {} < {expected} ({batch_size}x{time_steps}x{num_classes})",
                 data.len()
             )));
         }
 
-        Ok(ctc_greedy_decode(
-            &data[..expected],
-            time_steps,
-            num_classes,
-            &self.dict,
-            self.rec_score_thresh,
-        ))
+        for (slot, plan) in chunk.iter().enumerate() {
+            let item_logits = &data[slot * per_item..(slot + 1) * per_item];
+            if let Some((line, _score)) = ctc_greedy_decode(
+                item_logits,
+                time_steps,
+                num_classes,
+                &self.dict,
+                self.rec_score_thresh,
+            ) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    recognized_by_idx[plan.orig_idx] = Some(trimmed.to_owned());
+                }
+            }
+        }
+
+        Ok(())
     }
+}
+
+/// Determines the maximum safe recognition micro-batch size from an ONNX input tensor shape.
+///
+/// Enables micro-batching ([`MAX_REC_MICRO_BATCH`]) only when rank is 4 and axis 0 is dynamic
+/// (`< 0`, e.g. `-1`), falling back cleanly to `1` for static-batch models (`[1, 3, H, W]`).
+#[must_use]
+pub fn rec_batch_cap_for_input_shape(shape: Option<&[i64]>) -> usize {
+    match shape {
+        Some([batch_dim, _, _, _]) if *batch_dim < 0 => MAX_REC_MICRO_BATCH,
+        _ => 1,
+    }
+}
+
+/// Computes the effective micro-batch size (`1..=batch_cap`) for crops of width `tensor_w`.
+#[must_use]
+pub fn effective_rec_batch_size(tensor_w: usize, batch_cap: usize) -> usize {
+    if batch_cap <= 1 {
+        return 1;
+    }
+    (MAX_REC_BATCH_WIDTH_BUDGET / tensor_w.max(1)).clamp(1, batch_cap)
+}
+
+fn detect_rec_batch_cap(session: &Session) -> usize {
+    let shape = session
+        .inputs()
+        .first()
+        .and_then(|outlet| outlet.dtype().tensor_shape())
+        .map(|s| &**s);
+    rec_batch_cap_for_input_shape(shape)
+}
+
+fn build_rec_crop_plans(boxes: &[TextBox], img_w: u32, img_h: u32) -> Vec<RecCropPlan> {
+    let mut plans = Vec::with_capacity(boxes.len());
+    for (orig_idx, bbox) in boxes.iter().enumerate() {
+        let x0 = bbox.x0.min(img_w);
+        let y0 = bbox.y0.min(img_h);
+        let x1 = bbox.x1.min(img_w);
+        let y1 = bbox.y1.min(img_h);
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let (target_w, tensor_w) = compute_rec_crop_widths(w, h);
+        plans.push(RecCropPlan {
+            orig_idx,
+            x0,
+            y0,
+            w,
+            h,
+            target_w,
+            tensor_w,
+        });
+    }
+    plans
+}
+
+fn max_rec_batch_floats(plans: &[RecCropPlan], batch_cap: usize) -> usize {
+    let h = REC_IMAGE_HEIGHT as usize;
+    let mut max_floats = 0usize;
+    let mut i = 0usize;
+    while i < plans.len() {
+        let tensor_w = plans[i].tensor_w;
+        let mut run_end = i + 1;
+        if batch_cap > 1 {
+            while run_end < plans.len() && plans[run_end].tensor_w == tensor_w {
+                run_end += 1;
+            }
+        }
+        let chunk_len = (run_end - i).min(effective_rec_batch_size(tensor_w, batch_cap));
+        max_floats = max_floats.max(chunk_len * 3 * h * tensor_w);
+        i = run_end;
+    }
+    max_floats
 }
 
 fn first_input_name(session: &Session, fallback: &str) -> String {
@@ -457,28 +727,46 @@ pub fn compute_det_resize_dims(orig_w: u32, orig_h: u32, det_max_side_len: u32) 
     )
 }
 
-fn preprocess_det(img: &RgbImage, det_max_side_len: u32) -> Array4<f32> {
+/// Resizes `img` for `DBNet` detection only when its dimensions differ from
+/// [`compute_det_resize_dims`], borrowing `img` via [`Cow::Borrowed`] with zero frame clone when
+/// no resize is required.
+#[must_use]
+pub fn resize_det_cow(img: &RgbImage, det_max_side_len: u32) -> Cow<'_, RgbImage> {
     let (target_w, target_h) = compute_det_resize_dims(img.width(), img.height(), det_max_side_len);
-    let resized = if img.width() == target_w && img.height() == target_h {
-        img.clone()
+    if img.width() == target_w && img.height() == target_h {
+        Cow::Borrowed(img)
     } else {
-        resize(img, target_w, target_h, FilterType::Triangle)
-    };
-
-    let h = target_h as usize;
-    let w = target_w as usize;
-    let mut tensor = Array4::<f32>::zeros((1, 3, h, w));
-    for y in 0..h {
-        for x in 0..w {
-            #[allow(clippy::cast_possible_truncation)]
-            let px = resized.get_pixel(x as u32, y as u32);
-            for c in 0..3 {
-                tensor[[0, c, y, x]] =
-                    (f32::from(px[c]) / 255.0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
-            }
-        }
+        Cow::Owned(resize(img, target_w, target_h, FilterType::Triangle))
     }
-    tensor
+}
+
+/// Normalizes an RGB image for `DBNet` detection into `out` (`[1, 3, H, W]` CHW layout), reusing
+/// `out`'s existing allocation when sufficient and borrowing `img` when no resize is needed.
+pub fn preprocess_det_into(
+    img: &RgbImage,
+    det_max_side_len: u32,
+    out: &mut Vec<f32>,
+) -> (usize, usize) {
+    let resized = resize_det_cow(img, det_max_side_len);
+    let h = resized.height() as usize;
+    let w = resized.width() as usize;
+    let plane_len = h * w;
+    let total_len = 3 * plane_len;
+    out.resize(total_len, 0.0);
+
+    let (r_plane, rest) = out[..total_len].split_at_mut(plane_len);
+    let (g_plane, b_plane) = rest.split_at_mut(plane_len);
+    for ((px, r_out), (g_out, b_out)) in resized
+        .as_raw()
+        .chunks_exact(3)
+        .zip(r_plane.iter_mut())
+        .zip(g_plane.iter_mut().zip(b_plane.iter_mut()))
+    {
+        *r_out = IMAGENET_NORM_LUTS[0][px[0] as usize];
+        *g_out = IMAGENET_NORM_LUTS[1][px[1] as usize];
+        *b_out = IMAGENET_NORM_LUTS[2][px[2] as usize];
+    }
+    (h, w)
 }
 
 #[allow(
@@ -486,58 +774,104 @@ fn preprocess_det(img: &RgbImage, det_max_side_len: u32) -> Array4<f32> {
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn preprocess_cls(crop: &RgbImage) -> Array4<f32> {
+fn preprocess_cls_into(crop: &RgbImage, out: &mut Vec<f32>) {
     let aspect = crop.width().max(1) as f32 / crop.height().max(1) as f32;
     let scaled_w = ((CLS_INPUT_HEIGHT as f32 * aspect).ceil() as u32).clamp(1, CLS_INPUT_WIDTH);
     let resized = resize(crop, scaled_w, CLS_INPUT_HEIGHT, FilterType::Triangle);
 
     let h = CLS_INPUT_HEIGHT as usize;
     let w = CLS_INPUT_WIDTH as usize;
-    let mut tensor = Array4::<f32>::zeros((1, 3, h, w));
+    let plane_len = h * w;
+    let total_len = 3 * plane_len;
+    out.resize(total_len, 0.0);
+
+    let sw = scaled_w as usize;
+    let (r_plane, rest) = out[..total_len].split_at_mut(plane_len);
+    let (g_plane, b_plane) = rest.split_at_mut(plane_len);
+    let raw = resized.as_raw();
+
     for y in 0..h {
-        for x in 0..(scaled_w as usize) {
-            let px = resized.get_pixel(x as u32, y as u32);
-            for c in 0..3 {
-                tensor[[0, c, y, x]] =
-                    (f32::from(px[c]) / 255.0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
-            }
+        let src_row = &raw[y * sw * 3..(y + 1) * sw * 3];
+        let dst_off = y * w;
+        let r_row = &mut r_plane[dst_off..dst_off + w];
+        let g_row = &mut g_plane[dst_off..dst_off + w];
+        let b_row = &mut b_plane[dst_off..dst_off + w];
+        for (x, px) in src_row.chunks_exact(3).enumerate() {
+            r_row[x] = IMAGENET_NORM_LUTS[0][px[0] as usize];
+            g_row[x] = IMAGENET_NORM_LUTS[1][px[1] as usize];
+            b_row[x] = IMAGENET_NORM_LUTS[2][px[2] as usize];
+        }
+        if sw < w {
+            r_row[sw..w].fill(0.0);
+            g_row[sw..w].fill(0.0);
+            b_row[sw..w].fill(0.0);
         }
     }
-    tensor
 }
 
+/// Computes `(target_w, tensor_w)` for resizing a recognition crop to [`REC_IMAGE_HEIGHT`] with
+/// minimum zero-padded tensor width [`REC_MIN_WIDTH`].
+#[must_use]
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-pub(crate) fn preprocess_rec(crop: &RgbImage) -> Array4<f32> {
-    let aspect = crop.width().max(1) as f32 / crop.height().max(1) as f32;
+pub fn compute_rec_crop_widths(crop_w: u32, crop_h: u32) -> (u32, usize) {
+    let aspect = crop_w.max(1) as f32 / crop_h.max(1) as f32;
     let target_w = ((REC_IMAGE_HEIGHT as f32 * aspect).ceil() as u32).clamp(1, REC_MAX_WIDTH);
-    let resized = resize(crop, target_w, REC_IMAGE_HEIGHT, FilterType::Triangle);
-
-    let h = REC_IMAGE_HEIGHT as usize;
     let tensor_w = target_w.max(REC_MIN_WIDTH) as usize;
-    let mut tensor = Array4::<f32>::zeros((1, 3, h, tensor_w));
-    for y in 0..h {
-        for x in 0..(target_w as usize) {
-            let px = resized.get_pixel(x as u32, y as u32);
-            for c in 0..3 {
-                tensor[[0, c, y, x]] = (f32::from(px[c]) / 255.0 - 0.5) / 0.5;
-            }
-        }
-    }
-    tensor
+    (target_w, tensor_w)
 }
 
-fn crop_rgb(img: &RgbImage, bbox: TextBox) -> RgbImage {
-    let x0 = bbox.x0.min(img.width());
-    let y0 = bbox.y0.min(img.height());
-    let x1 = bbox.x1.min(img.width());
-    let y1 = bbox.y1.min(img.height());
-    let w = x1.saturating_sub(x0);
-    let h = y1.saturating_sub(y0);
-    crop_imm(img, x0, y0, w, h).to_image()
+/// Resizes `crop` to `(target_w, REC_IMAGE_HEIGHT)` and writes normalized CHW `f32` values into
+/// `slot_dst` (`3 * REC_IMAGE_HEIGHT * tensor_w` elements), zero-filling any right-pad columns
+/// `target_w..tensor_w`.
+pub fn write_rec_crop_chw<I>(crop: &I, target_w: u32, tensor_w: usize, slot_dst: &mut [f32])
+where
+    I: GenericImageView<Pixel = Rgb<u8>>,
+{
+    let resized = resize(crop, target_w, REC_IMAGE_HEIGHT, FilterType::Triangle);
+    let h = REC_IMAGE_HEIGHT as usize;
+    let tw = target_w as usize;
+    assert_eq!(
+        slot_dst.len(),
+        3 * h * tensor_w,
+        "slot_dst length must equal 3 * REC_IMAGE_HEIGHT * tensor_w"
+    );
+
+    let plane_len = h * tensor_w;
+    let (r_plane, rest) = slot_dst.split_at_mut(plane_len);
+    let (g_plane, b_plane) = rest.split_at_mut(plane_len);
+    let raw = resized.as_raw();
+
+    for y in 0..h {
+        let src_row = &raw[y * tw * 3..(y + 1) * tw * 3];
+        let dst_off = y * tensor_w;
+        let r_row = &mut r_plane[dst_off..dst_off + tensor_w];
+        let g_row = &mut g_plane[dst_off..dst_off + tensor_w];
+        let b_row = &mut b_plane[dst_off..dst_off + tensor_w];
+        for (x, px) in src_row.chunks_exact(3).enumerate() {
+            r_row[x] = REC_NORM_LUT[px[0] as usize];
+            g_row[x] = REC_NORM_LUT[px[1] as usize];
+            b_row[x] = REC_NORM_LUT[px[2] as usize];
+        }
+        if tw < tensor_w {
+            r_row[tw..tensor_w].fill(0.0);
+            g_row[tw..tensor_w].fill(0.0);
+            b_row[tw..tensor_w].fill(0.0);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn preprocess_rec(crop: &RgbImage) -> Array4<f32> {
+    let (target_w, tensor_w) = compute_rec_crop_widths(crop.width(), crop.height());
+    let h = REC_IMAGE_HEIGHT as usize;
+    let mut buf = vec![0.0f32; 3 * h * tensor_w];
+    write_rec_crop_chw(crop, target_w, tensor_w, &mut buf);
+    Array4::from_shape_vec((1, 3, h, tensor_w), buf)
+        .expect("3 * REC_IMAGE_HEIGHT * tensor_w matches (1, 3, h, tensor_w)")
 }
 
 /// Pure-Rust `DBNet` post-processing: binarization (`> DET_THRESH`), 8-connected component
@@ -886,4 +1220,228 @@ pub fn ctc_greedy_decode(
         return None;
     }
     Some((text, avg_score))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::ptr;
+
+    use image::imageops::crop_imm;
+    use image::{Rgb, RgbImage};
+
+    use super::{
+        IMAGENET_MEAN, IMAGENET_STD, MAX_REC_MICRO_BATCH, REC_IMAGE_HEIGHT, REC_MIN_WIDTH, TextBox,
+        ZeroizingF32Buf, build_rec_crop_plans, compute_rec_crop_widths, effective_rec_batch_size,
+        max_rec_batch_floats, preprocess_cls_into, preprocess_det_into, preprocess_rec,
+        rec_batch_cap_for_input_shape, resize_det_cow, write_rec_crop_chw,
+    };
+
+    #[test]
+    fn resize_det_cow_borrows_when_dimensions_match_and_resizes_otherwise() {
+        let exact = RgbImage::from_pixel(960, 640, Rgb([12, 34, 56]));
+        let cow_same = resize_det_cow(&exact, 960);
+        assert!(
+            matches!(cow_same, Cow::Borrowed(_)),
+            "matching multiple-of-32 dimensions <= det_max_side_len must borrow without cloning"
+        );
+        assert!(ptr::eq(cow_same.as_raw().as_ptr(), exact.as_raw().as_ptr()));
+
+        let unaligned = RgbImage::from_pixel(1000, 500, Rgb([12, 34, 56]));
+        let cow_resized = resize_det_cow(&unaligned, 960);
+        assert!(matches!(cow_resized, Cow::Owned(_)));
+        assert_eq!(cow_resized.dimensions(), (960, 480));
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn preprocess_det_into_is_bit_exact_and_reuses_buffer_allocation() {
+        // 32x32 image = 1024 pixels covering all 256 byte values in every channel.
+        let mut img = RgbImage::new(32, 32);
+        for (idx, px) in img.pixels_mut().enumerate() {
+            let r = (idx & 0xFF) as u8;
+            let g = ((idx.wrapping_mul(3) + 17) & 0xFF) as u8;
+            let b = ((255usize.wrapping_sub(idx)) & 0xFF) as u8;
+            *px = Rgb([r, g, b]);
+        }
+
+        let mut buf = Vec::new();
+        let (h, w) = preprocess_det_into(&img, 960, &mut buf);
+        assert_eq!((h, w), (32, 32));
+        assert_eq!(buf.len(), 3 * 32 * 32);
+
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let px = img.get_pixel(x as u32, y as u32);
+                for c in 0..3usize {
+                    let expected = (f32::from(px[c]) / 255.0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
+                    let actual = buf[(c * 32 + y) * 32 + x];
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "bit mismatch at c={c}, y={y}, x={x}"
+                    );
+                }
+            }
+        }
+
+        let ptr_before = buf.as_ptr();
+        let cap_before = buf.capacity();
+        let (h2, w2) = preprocess_det_into(&img, 960, &mut buf);
+        assert_eq!((h2, w2), (32, 32));
+        assert_eq!(buf.as_ptr(), ptr_before, "buffer must be reused in-place");
+        assert_eq!(buf.capacity(), cap_before);
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn write_rec_crop_chw_matches_preprocess_rec_on_subimage_and_clears_dirty_padding() {
+        let mut page = RgbImage::new(200, 200);
+        for (y, x, px) in page.enumerate_pixels_mut() {
+            *px = Rgb([(x & 0xFF) as u8, (y & 0xFF) as u8, ((x ^ y) & 0xFF) as u8]);
+        }
+
+        // 1. Wide crop (`target_w > REC_MIN_WIDTH`) via `crop_imm` view vs owned `preprocess_rec`.
+        let wide_view = crop_imm(&page, 10, 20, 140, 24);
+        let wide_owned = wide_view.to_image();
+        let ref_wide = preprocess_rec(&wide_owned);
+        let (tw, tensor_w) = compute_rec_crop_widths(140, 24);
+        let mut dirty_buf = vec![99.0f32; 3 * (REC_IMAGE_HEIGHT as usize) * tensor_w];
+        write_rec_crop_chw(&*wide_view, tw, tensor_w, &mut dirty_buf);
+        let ref_slice = ref_wide.as_slice().expect("standard layout");
+        assert_eq!(dirty_buf.len(), ref_slice.len());
+        for (a, b) in dirty_buf.iter().zip(ref_slice.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 2. Narrow vertical crop (`target_w < REC_MIN_WIDTH`) into a dirty non-zero buffer must
+        //    overwrite right-pad columns `tw..REC_MIN_WIDTH` with exact 0.0.
+        let narrow_view = crop_imm(&page, 5, 5, 4, 120);
+        let (ntw, ntensor_w) = compute_rec_crop_widths(4, 120);
+        assert!(
+            (ntw as usize) < ntensor_w,
+            "narrow crop should require right padding"
+        );
+        assert_eq!(ntensor_w, REC_MIN_WIDTH as usize);
+        let mut narrow_buf = vec![-42.0f32; 3 * (REC_IMAGE_HEIGHT as usize) * ntensor_w];
+        write_rec_crop_chw(&*narrow_view, ntw, ntensor_w, &mut narrow_buf);
+        for c in 0..3usize {
+            for y in 0..(REC_IMAGE_HEIGHT as usize) {
+                for x in (ntw as usize)..ntensor_w {
+                    assert_eq!(
+                        narrow_buf[(c * (REC_IMAGE_HEIGHT as usize) + y) * ntensor_w + x].to_bits(),
+                        0.0f32.to_bits(),
+                        "stale value leaked into right-pad region at c={c}, y={y}, x={x}"
+                    );
+                }
+            }
+        }
+
+        // 3. `preprocess_cls_into` into a dirty buffer must also zero right-pad columns.
+        let mut cls_dirty = vec![77.0f32; 3 * 80 * 160];
+        preprocess_cls_into(&narrow_view.to_image(), &mut cls_dirty);
+        assert_eq!(cls_dirty[159].to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn zeroizing_f32_buf_clears_active_and_spare_capacity() {
+        let mut zbuf = ZeroizingF32Buf::with_capacity(64);
+        zbuf.as_vec_mut()
+            .extend((0..64u8).map(|i| f32::from(i) + 1.0));
+        zbuf.as_vec_mut().truncate(8);
+        assert_eq!(zbuf.as_slice().len(), 8);
+        let cap = zbuf.as_vec_mut().capacity();
+        assert!(cap >= 64);
+
+        zbuf.zeroize_all();
+        assert_eq!(zbuf.as_slice(), &[] as &[f32]);
+        assert_eq!(zbuf.as_vec_mut().capacity(), cap);
+    }
+
+    #[test]
+    fn rec_micro_batch_shape_detection_and_exact_width_reading_order() {
+        // Dynamic axis 0 enables micro-batching; static axis 0 or non-4D falls back to 1.
+        assert_eq!(
+            rec_batch_cap_for_input_shape(Some(&[-1, 3, 48, -1])),
+            MAX_REC_MICRO_BATCH
+        );
+        assert_eq!(rec_batch_cap_for_input_shape(Some(&[1, 3, 48, -1])), 1);
+        assert_eq!(rec_batch_cap_for_input_shape(Some(&[4, 3, 48, -1])), 1);
+        assert_eq!(rec_batch_cap_for_input_shape(Some(&[-1, 3, 48])), 1);
+        assert_eq!(rec_batch_cap_for_input_shape(None), 1);
+
+        // Width-adaptive batch cap respects both `batch_cap` and cache width budget (1536 px).
+        assert_eq!(effective_rec_batch_size(64, 1), 1);
+        assert_eq!(effective_rec_batch_size(64, MAX_REC_MICRO_BATCH), 8);
+        assert_eq!(effective_rec_batch_size(192, MAX_REC_MICRO_BATCH), 8);
+        assert_eq!(effective_rec_batch_size(320, MAX_REC_MICRO_BATCH), 4);
+        assert_eq!(effective_rec_batch_size(960, MAX_REC_MICRO_BATCH), 1);
+
+        // Interleaved boxes in reading order: 10 equal-width boxes (w=120, h=24 -> tensor_w=240,
+        // effective batch=6) mixed with distinct-width boxes (w=200, w=60, w=300) and a zero-area
+        // degenerate box. Verify grouping never mixes unequal widths and reconstructs reading order.
+        let mut boxes = Vec::new();
+        let widths = [200u32, 120, 60, 120, 120, 300, 120, 120, 120, 60, 120, 120];
+        for (i, &w) in widths.iter().enumerate() {
+            let y0 = u32::try_from(i * 30).unwrap();
+            boxes.push(TextBox {
+                x0: 10,
+                y0,
+                x1: 10 + w,
+                y1: y0 + 24,
+            });
+        }
+        // Degenerate zero-width box in the middle
+        boxes.insert(
+            3,
+            TextBox {
+                x0: 50,
+                y0: 90,
+                x1: 50,
+                y1: 114,
+            },
+        );
+
+        let mut plans = build_rec_crop_plans(&boxes, 1000, 1000);
+        assert_eq!(plans.len(), widths.len());
+        plans.sort_by_key(|p| p.tensor_w);
+
+        let max_floats = max_rec_batch_floats(&plans, MAX_REC_MICRO_BATCH);
+        assert!(max_floats > 0);
+
+        let mut results: Vec<Option<String>> = vec![None; boxes.len()];
+        let mut cursor = 0usize;
+        let mut multi_item_batches = 0usize;
+        while cursor < plans.len() {
+            let tw = plans[cursor].tensor_w;
+            let mut end = cursor + 1;
+            while end < plans.len() && plans[end].tensor_w == tw {
+                end += 1;
+            }
+            let cap = effective_rec_batch_size(tw, MAX_REC_MICRO_BATCH);
+            for chunk in plans[cursor..end].chunks(cap) {
+                assert!(chunk.iter().all(|p| p.tensor_w == tw));
+                if chunk.len() > 1 {
+                    multi_item_batches += 1;
+                }
+                for p in chunk {
+                    results[p.orig_idx] = Some(format!("line_{}_w{}", p.orig_idx, p.w));
+                }
+            }
+            cursor = end;
+        }
+        assert!(
+            multi_item_batches >= 2,
+            "expected equal-width runs to form multi-crop micro-batches"
+        );
+
+        let joined: Vec<String> = results.into_iter().flatten().collect();
+        let expected: Vec<String> = boxes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.width() > 0 && b.height() > 0)
+            .map(|(idx, b)| format!("line_{idx}_w{}", b.width()))
+            .collect();
+        assert_eq!(joined, expected);
+    }
 }
