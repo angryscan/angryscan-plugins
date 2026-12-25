@@ -14,9 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ads-connector-common = { version = "0.1.0", path = "../../../libs/ads-connector-common" }
-ads-plugin = { workspace = true }
 ads-plugin-sdk = { workspace = true }
-ads-types = { workspace = true }
 futures = { version = "0.3", default-features = false }
 getrandom = { workspace = true }
 hex = { workspace = true }
@@ -25,11 +23,11 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 smb = { version = "0.13.0", default-features = false, features = ["sign", "encrypt", "compress", "async", "netbios-transport"] }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 url = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+ads-plugin = { workspace = true }
 toml = { workspace = true }
 
 [lints.rust]

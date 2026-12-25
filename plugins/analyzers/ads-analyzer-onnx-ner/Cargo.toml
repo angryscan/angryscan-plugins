@@ -13,7 +13,6 @@ description = "CPU-only INT8 ONNX NER analyzer plugin (native-c-abi v1.2)."
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ads-plugin = { workspace = true }
 ads-plugin-sdk = { workspace = true }
 ndarray = { workspace = true }
 ort = { workspace = true }
@@ -22,6 +21,7 @@ serde_json = { workspace = true }
 tokenizers = { workspace = true }
 
 [dev-dependencies]
+ads-plugin = { workspace = true }
 tempfile = { workspace = true }
 
 [lints.rust]

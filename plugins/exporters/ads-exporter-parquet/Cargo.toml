@@ -13,7 +13,6 @@ description = "Apache Parquet Stage B post-scan exporter plugin (native-c-abi v1
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ads-plugin = { workspace = true }
 ads-plugin-sdk = { workspace = true }
 arrow-array = { version = "55", default-features = false }
 arrow-schema = { version = "55", default-features = false }
@@ -22,6 +21,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+ads-plugin = { workspace = true }
 bytes = "1"
 tempfile = { workspace = true }
 

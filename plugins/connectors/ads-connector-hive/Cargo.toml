@@ -24,7 +24,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
-tokio-util = { workspace = true }
 url = { workspace = true }
 zeroize = { workspace = true }
 

@@ -13,17 +13,17 @@ description = "Apache Parquet structured record extractor plugin (native-c-abi v
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ads-plugin = { workspace = true }
 ads-plugin-sdk = { workspace = true }
 arrow-array = { version = "55", default-features = false }
 arrow-cast = { version = "55", default-features = false }
-arrow-schema = { version = "55", default-features = false }
 bytes = "1"
 parquet = { version = "55", default-features = false, features = ["arrow", "snap", "zstd", "flate2", "lz4", "brotli"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+ads-plugin = { workspace = true }
+arrow-schema = { version = "55", default-features = false }
 tempfile = { workspace = true }
 
 [lints.rust]
