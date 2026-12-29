@@ -1,14 +1,21 @@
-//! Read-only `MongoDB` tabular connector plugin (`ADS_ABI_V1` v1.4).
+//! Read-only `MongoDB` tabular connector plugin (`ADS_ABI_V1` v1.5).
 
 pub mod bson_util;
 pub mod client;
 pub mod config;
 
+#[cfg(test)]
+mod hierarchy_tests;
+
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
 use ads_connector_common::fast_scan::{FastScanLimiter, effective_batch_limit};
 use ads_connector_common::filter::{PathGlobFilter, compile_glob_filter};
+use ads_connector_common::hierarchy::{
+    paginate_entries_with_cancel, validate_keyset_cursor, validate_list_request,
+};
 use ads_connector_common::row_locator::{TypedKeyValue, encode_row_locator};
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
 use ads_plugin::native_abi::ADS_READ_PLAN_FAST_SCAN;
@@ -19,9 +26,11 @@ use ads_plugin_sdk::traits::{
     NativePlugin, OwnedLocatorSegment, OwnedRecordField, OwnedRecordRow,
 };
 use ads_plugin_sdk::{
-    ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
-    ADS_CONNECTOR_CAP_RECORD_STREAM, ADS_CONNECTOR_CAP_TEST_CONNECTION, ConnectorCallCancel,
-    ConnectorCancelToken, HostContext, SdkError, SdkResult,
+    ADS_ABI_MINOR_V1_5, ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+    ADS_CONNECTOR_CAP_LIST_CHILDREN, ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RECORD_STREAM,
+    ADS_CONNECTOR_CAP_TEST_CONNECTION, ConnectorCallCancel, ConnectorCancelToken,
+    ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint, ConnectorListPage,
+    ConnectorListRequest, HostContext, SdkError, SdkResult,
 };
 use mongodb::Client;
 use mongodb::bson::{Bson, Document};
@@ -32,9 +41,12 @@ use crate::bson_util::{
     extract_flattened_field, flatten_document, parse_reveal_segments,
 };
 use crate::client::{
-    build_client, discover_collections, fetch_keyset_batch, fetch_reveal_doc, ping_server,
+    build_client, discover_collections, discover_collections_for_databases, fetch_keyset_batch,
+    fetch_reveal_doc, list_collections_in_database, list_databases, ping_server,
 };
-use crate::config::{MongoCollectionKey, MongoConfig};
+use crate::config::{
+    MongoCollectionKey, MongoConfig, MongoDatabaseKey, MongoRootSelection, is_system_collection,
+};
 
 /// Native `MongoDB` tabular connector plugin.
 pub struct MongoConnector {
@@ -95,7 +107,9 @@ impl ConnectorPlugin for MongoConnector {
             cap_flags: ADS_CONNECTOR_CAP_RECORD_STREAM
                 | ADS_CONNECTOR_CAP_CURSOR_RESUME
                 | ADS_CONNECTOR_CAP_TEST_CONNECTION
-                | ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+                | ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN
+                | ADS_CONNECTOR_CAP_LIST_CHILDREN
+                | ADS_CONNECTOR_CAP_MULTI_ROOT,
             max_concurrent_opens: 4,
             uri_schemes: vec![String::from("mongodb"), String::from("mongodb+srv")],
         }
@@ -120,11 +134,14 @@ impl ConnectorPlugin for MongoConnector {
     }
 
     fn discover(&self, callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
+        if callbacks.is_cancelled() {
+            return Err(SdkError::cancelled("mongodb discovery cancelled"));
+        }
         let filter = PathGlobFilter::compile(
             &self.config.include_collections,
             &self.config.exclude_collections,
         )?;
-        self.discover_with_filter(&filter, callbacks)
+        self.discover_with_filter(&filter, None, callbacks)
     }
 
     fn discover_v2(
@@ -133,13 +150,17 @@ impl ConnectorPlugin for MongoConnector {
         ctx: &ConnectorDiscoverContext<'_>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
-        let filter = compile_glob_filter(
-            &self.config.include_collections,
-            &self.config.exclude_collections,
-            ctx.include_globs_json,
-            ctx.exclude_globs_json,
-        )?;
-        self.discover_with_filter(&filter, callbacks)
+        let (filter, selection) = self.prepare_discover_v2(ctx, || callbacks.is_cancelled())?;
+        self.discover_with_filter(&filter, selection.as_ref(), callbacks)
+    }
+
+    fn list_children(
+        &self,
+        _host: &HostContext<'_>,
+        req: &ConnectorListRequest<'_>,
+        cancel: &ConnectorCallCancel<'_>,
+    ) -> SdkResult<ConnectorListPage> {
+        self.list_children_with_cancel(req, || cancel.is_cancelled())
     }
 
     fn open_object(
@@ -349,29 +370,105 @@ impl ConnectorPlugin for MongoConnector {
 }
 
 impl MongoConnector {
+    fn prepare_discover_v2(
+        &self,
+        ctx: &ConnectorDiscoverContext<'_>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> SdkResult<(PathGlobFilter, Option<MongoRootSelection>)> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("mongodb discovery cancelled"));
+        }
+        let filter = compile_glob_filter(
+            &self.config.include_collections,
+            &self.config.exclude_collections,
+            ctx.include_globs_json,
+            ctx.exclude_globs_json,
+        )?;
+        let selection = if ctx.selected_roots.is_empty() {
+            None
+        } else {
+            Some(self.config.parse_selected_roots(&ctx.selected_roots)?)
+        };
+        Ok((filter, selection))
+    }
+
+    fn list_children_with_cancel(
+        &self,
+        req: &ConnectorListRequest<'_>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> SdkResult<ConnectorListPage> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("mongodb list_children cancelled"));
+        }
+        let validated = validate_list_request(req)?;
+        let _ = validate_keyset_cursor(&validated)?;
+        let target_db = self.config.parse_parent_key(validated.parent_key)?;
+
+        let entries = match target_db {
+            None => {
+                let dbs = if self.config.databases.is_empty() {
+                    let cfg = self.config.clone();
+                    let cell = Arc::clone(&self.client);
+                    self.runtime.block_on_cancellable(
+                        async move {
+                            let client = get_or_init_client(&cell, &cfg).await?;
+                            list_databases(&client, &cfg).await
+                        },
+                        &is_cancelled,
+                    )?
+                } else {
+                    self.config.databases.clone()
+                };
+                build_database_child_entries(&self.config, dbs)?
+            }
+            Some(db) => {
+                let filter = PathGlobFilter::compile(
+                    &self.config.include_collections,
+                    &self.config.exclude_collections,
+                )?;
+                let cfg = self.config.clone();
+                let cell = Arc::clone(&self.client);
+                let db_for_query = db.clone();
+                let collections = self.runtime.block_on_cancellable(
+                    async move {
+                        let client = get_or_init_client(&cell, &cfg).await?;
+                        list_collections_in_database(&client, &cfg, &db_for_query).await
+                    },
+                    &is_cancelled,
+                )?;
+                build_collection_child_entries(&db, collections, &filter)?
+            }
+        };
+
+        paginate_entries_with_cancel(entries, req, is_cancelled, false)
+    }
+
     fn discover_with_filter(
         &self,
         filter: &PathGlobFilter,
+        selection: Option<&MongoRootSelection>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
         let cfg = self.config.clone();
         let cell = Arc::clone(&self.client);
+        let selected_dbs = selection.map(MongoRootSelection::target_databases);
         let collections = self.runtime.block_on_cancellable(
             async move {
                 let client = get_or_init_client(&cell, &cfg).await?;
-                discover_collections(&client, &cfg).await
+                match selected_dbs {
+                    Some(dbs) => discover_collections_for_databases(&client, &cfg, &dbs).await,
+                    None => discover_collections(&client, &cfg).await,
+                }
             },
             || callbacks.is_cancelled(),
         )?;
 
-        for (database, collection) in collections {
+        let filtered = filter_discovered_collections(collections, filter, selection);
+        for (database, collection) in filtered {
             if callbacks.is_cancelled() {
                 return Err(SdkError::cancelled("mongodb discovery cancelled"));
             }
             let qualified = format!("{database}.{collection}");
-            if !filter.is_allowed(&qualified) {
-                continue;
-            }
             let uri = self.config.format_collection_uri(&database, &collection);
             let opaque_key = MongoCollectionKey {
                 database: database.clone(),
@@ -405,6 +502,8 @@ impl MongoConnector {
             ));
         }
         let key = MongoCollectionKey::from_opaque_key(opaque_key)?;
+        self.config
+            .validate_collection_access(&key.database, &key.collection, "opaque_key")?;
         let last_id = if let Some(raw_cursor) = opts.resume_cursor {
             Some(MongoCursor::decode_and_validate(
                 raw_cursor,
@@ -495,12 +594,102 @@ fn build_record_row(
     Some(OwnedRecordRow { fields })
 }
 
+/// Builds database-level [`ConnectorChildEntry`] items for `MongoDB` `list_children`.
+pub fn build_database_child_entries(
+    config: &MongoConfig,
+    databases: Vec<String>,
+) -> SdkResult<Vec<ConnectorChildEntry>> {
+    let mut entries = Vec::with_capacity(databases.len());
+    for db in databases {
+        if config.validate_database_access(&db, "database").is_err() {
+            continue;
+        }
+        let opaque_key = MongoDatabaseKey {
+            database: db.clone(),
+        }
+        .to_opaque_key()?;
+        entries.push(ConnectorChildEntry {
+            kind: ConnectorChildKind::Database,
+            has_children_hint: ConnectorHasChildrenHint::True,
+            item_count_hint: None,
+            size_bytes: None,
+            opaque_key,
+            display_name: db,
+        });
+    }
+    Ok(entries)
+}
+
+/// Builds collection-level [`ConnectorChildEntry`] items for `MongoDB` `list_children`.
+pub fn build_collection_child_entries(
+    database: &str,
+    collections: Vec<String>,
+    filter: &PathGlobFilter,
+) -> SdkResult<Vec<ConnectorChildEntry>> {
+    let mut entries = Vec::with_capacity(collections.len());
+    for coll in collections {
+        if is_system_collection(&coll) {
+            continue;
+        }
+        let qualified = format!("{database}.{coll}");
+        if !filter.is_allowed(&qualified) {
+            continue;
+        }
+        let opaque_key = MongoCollectionKey {
+            database: database.to_owned(),
+            collection: coll.clone(),
+        }
+        .to_opaque_key()?;
+        entries.push(ConnectorChildEntry {
+            kind: ConnectorChildKind::Collection,
+            has_children_hint: ConnectorHasChildrenHint::False,
+            item_count_hint: None,
+            size_bytes: None,
+            opaque_key,
+            display_name: coll,
+        });
+    }
+    Ok(entries)
+}
+
+/// Filters and deduplicates discovered `MongoDB` `(database, collection)` pairs against glob
+/// `filter` and `selection`.
+#[must_use]
+pub fn filter_discovered_collections(
+    collections: Vec<(String, String)>,
+    filter: &PathGlobFilter,
+    selection: Option<&MongoRootSelection>,
+) -> Vec<(String, String)> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(collections.len());
+    for (db, coll) in collections {
+        if is_system_collection(&coll) {
+            continue;
+        }
+        if let Some(sel) = selection
+            && !sel.matches(&db, &coll)
+        {
+            continue;
+        }
+        let qualified = format!("{db}.{coll}");
+        if !filter.is_allowed(&qualified) {
+            continue;
+        }
+        if seen.insert((db.clone(), coll.clone())) {
+            out.push((db, coll));
+        }
+    }
+    out
+}
+
+const PLUGIN_ABI_FLAGS: u32 = ADS_ABI_MINOR_V1_5;
+
 ads_plugin_sdk::export_native_plugin!(
     kind: connector,
     plugin: MongoConnector,
     id: "ads-connector-mongodb",
     version: env!("CARGO_PKG_VERSION"),
-    flags: ADS_ABI_MINOR_V1_4,
+    flags: PLUGIN_ABI_FLAGS,
 );
 
 #[cfg(test)]
@@ -564,10 +753,13 @@ mod tests {
         };
 
         let caps = plugin.capabilities();
+        assert_eq!(PLUGIN_ABI_FLAGS, ADS_ABI_MINOR_V1_5);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_RECORD_STREAM, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_CURSOR_RESUME, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_TEST_CONNECTION, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_LIST_CHILDREN, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_MULTI_ROOT, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_WRITE_BACK, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_BYTE_READ, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_RANDOM_ACCESS, 0);

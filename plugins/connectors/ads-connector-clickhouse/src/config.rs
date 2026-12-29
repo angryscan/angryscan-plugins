@@ -1,9 +1,10 @@
 //! Configuration, validation, URI formatting/parsing, and error sanitization for `ClickHouse`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
+use ads_connector_common::hierarchy::{validate_json_object_key, validate_selected_roots};
 use ads_connector_common::tls::TlsConfig;
 use ads_connector_common::uri::{
     format_host_for_uri, format_table_uri, parse_table_uri, sanitize_connection_string,
@@ -24,6 +25,14 @@ pub const MAX_BATCH_SIZE: usize = 10_000;
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
 /// Default query timeout in seconds.
 pub const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 60;
+/// Built-in `ClickHouse` system databases excluded from browsing, discovery, and reads.
+pub const SYSTEM_DATABASES: &[&str] = &["system", "information_schema", "INFORMATION_SCHEMA"];
+
+/// Returns `true` if `database` is a forbidden `ClickHouse` system database.
+#[must_use]
+pub fn is_system_database(database: &str) -> bool {
+    SYSTEM_DATABASES.contains(&database)
+}
 
 /// Transport scheme for `ClickHouse` HTTP(S) interface.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -47,8 +56,45 @@ impl ClickHouseScheme {
     }
 }
 
+/// Unique identifier for a `ClickHouse` database node in Connector ABI v1.5 `list_children`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClickHouseDatabaseKey {
+    /// Database name.
+    pub database: String,
+}
+
+impl ClickHouseDatabaseKey {
+    /// Encodes the database key into a canonical opaque JSON string.
+    pub fn to_opaque_key(&self) -> SdkResult<String> {
+        serde_json::to_string(self).map_err(|err| {
+            SdkError::invalid_argument(format!("failed to encode database key: {err}"))
+        })
+    }
+
+    /// Decodes and strictly validates an opaque JSON key into a [`ClickHouseDatabaseKey`].
+    pub fn from_opaque_key(raw: &str, field_name: &str) -> SdkResult<Self> {
+        let map = validate_json_object_key(raw, field_name)?;
+        if map.values().any(serde_json::Value::is_null) {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} must not contain null values"
+            )));
+        }
+        let key: Self = serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
+            SdkError::invalid_argument(format!("invalid clickhouse database key: {err}"))
+        })?;
+        if key.database.is_empty() {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} database must not be empty"
+            )));
+        }
+        Ok(key)
+    }
+}
+
 /// Unique identifier for a discovered `ClickHouse` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClickHouseTableKey {
     /// Database name.
     pub database: String,
@@ -65,7 +111,13 @@ impl ClickHouseTableKey {
 
     /// Decodes an opaque JSON key back into a [`ClickHouseTableKey`].
     pub fn from_opaque_key(raw: &str) -> SdkResult<Self> {
-        let key: Self = serde_json::from_str(raw).map_err(|err| {
+        let map = validate_json_object_key(raw, "opaque_key")?;
+        if map.values().any(serde_json::Value::is_null) {
+            return Err(SdkError::invalid_argument(
+                "opaque_key must not contain null values",
+            ));
+        }
+        let key: Self = serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
             SdkError::invalid_argument(format!("invalid opaque table key: {err}"))
         })?;
         if key.database.is_empty() || key.table.is_empty() {
@@ -74,6 +126,44 @@ impl ClickHouseTableKey {
             ));
         }
         Ok(key)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClickHouseSelectedRoot {
+    database: String,
+    #[serde(default)]
+    table: Option<String>,
+}
+
+/// Subsumed and deduplicated `selected_roots` filter for `ClickHouse` discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClickHouseRootSelection {
+    /// Whole databases selected (`{"database":"<db>"}`).
+    pub databases: BTreeSet<String>,
+    /// Specific `(database, table)` pairs selected, excluding tables subsumed by `databases`.
+    pub tables: BTreeSet<(String, String)>,
+}
+
+impl ClickHouseRootSelection {
+    /// Returns the deduplicated, sorted list of databases required for `system.tables` pushdown.
+    #[must_use]
+    pub fn target_databases(&self) -> Vec<String> {
+        let mut dbs = self.databases.clone();
+        for (db, _) in &self.tables {
+            dbs.insert(db.clone());
+        }
+        dbs.into_iter().collect()
+    }
+
+    /// Returns `true` if `(database, table)` is included in this selection.
+    #[must_use]
+    pub fn matches(&self, database: &str, table: &str) -> bool {
+        self.databases.contains(database)
+            || self
+                .tables
+                .contains(&(database.to_owned(), table.to_owned()))
     }
 }
 
@@ -325,6 +415,76 @@ impl ClickHouseConfig {
             None,
         )?;
         Ok(ClickHouseTableKey { database, table })
+    }
+
+    /// Validates that `database` is non-empty, non-system, and allowed by `self.databases`.
+    pub fn validate_database_access(&self, database: &str, field_name: &str) -> SdkResult<()> {
+        if database.is_empty() {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} database must not be empty"
+            )));
+        }
+        if is_system_database(database) {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} cannot access system database '{database}'"
+            )));
+        }
+        if !self.databases.is_empty() && !self.databases.iter().any(|allowed| allowed == database) {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} database '{database}' is outside configured databases allow-list"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates a `list_children` `parent_key` (`None` or `{"database":"<db>"}`).
+    pub fn parse_parent_key(&self, parent_key: Option<&str>) -> SdkResult<Option<String>> {
+        let Some(pk) = parent_key else {
+            return Ok(None);
+        };
+        let key = ClickHouseDatabaseKey::from_opaque_key(pk, "parent_key")?;
+        self.validate_database_access(&key.database, "parent_key")?;
+        Ok(Some(key.database))
+    }
+
+    /// Validates, deduplicates, and subsumes `selected_roots` for `discover_v2`.
+    pub fn parse_selected_roots(&self, roots: &[String]) -> SdkResult<ClickHouseRootSelection> {
+        let _ = validate_selected_roots(roots)?;
+        let mut databases = BTreeSet::new();
+        let mut raw_tables = BTreeSet::new();
+        for root in roots {
+            let map = validate_json_object_key(root, "selected_roots")?;
+            if map.values().any(serde_json::Value::is_null) {
+                return Err(SdkError::invalid_argument(
+                    "selected_roots must not contain null values",
+                ));
+            }
+            let parsed: RawClickHouseSelectedRoot =
+                serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
+                    SdkError::invalid_argument(format!(
+                        "invalid clickhouse selected_roots entry: {err}"
+                    ))
+                })?;
+            self.validate_database_access(&parsed.database, "selected_roots")?;
+            match parsed.table {
+                None => {
+                    databases.insert(parsed.database);
+                }
+                Some(table) => {
+                    if table.is_empty() {
+                        return Err(SdkError::invalid_argument(
+                            "selected_roots table must not be empty",
+                        ));
+                    }
+                    raw_tables.insert((parsed.database, table));
+                }
+            }
+        }
+        let tables = raw_tables
+            .into_iter()
+            .filter(|(db, _)| !databases.contains(db))
+            .collect();
+        Ok(ClickHouseRootSelection { databases, tables })
     }
 
     /// Redacts secrets from an error message.

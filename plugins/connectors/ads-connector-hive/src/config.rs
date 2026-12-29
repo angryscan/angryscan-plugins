@@ -1,8 +1,10 @@
 //! Configuration, validation, URI formatting/parsing, and error sanitization for Apache `HiveServer2`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
+use ads_connector_common::hierarchy::{validate_json_object_key, validate_selected_roots};
 use ads_connector_common::tls::TlsConfig;
 use ads_connector_common::uri::{
     format_host_for_uri, format_table_uri, parse_table_uri, sanitize_connection_string,
@@ -52,6 +54,7 @@ pub enum HiveAuthMode {
 
 /// Unique identifier for a discovered Hive table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HiveTableKey {
     /// Database name.
     pub database: String,
@@ -68,7 +71,13 @@ impl HiveTableKey {
 
     /// Decodes an opaque JSON key back into a [`HiveTableKey`].
     pub fn from_opaque_key(raw: &str) -> SdkResult<Self> {
-        let key: Self = serde_json::from_str(raw).map_err(|err| {
+        let map = validate_json_object_key(raw, "opaque_key")?;
+        if map.values().any(serde_json::Value::is_null) {
+            return Err(SdkError::invalid_argument(
+                "opaque_key must not contain null values",
+            ));
+        }
+        let key: Self = serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
             SdkError::invalid_argument(format!("invalid opaque table key: {err}"))
         })?;
         if key.database.is_empty() || key.table.is_empty() {
@@ -77,6 +86,41 @@ impl HiveTableKey {
             ));
         }
         Ok(key)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHiveParentKey {
+    database: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHiveSelectedRoot {
+    #[serde(default)]
+    database: Option<String>,
+    #[serde(default)]
+    table: Option<String>,
+}
+
+/// Subsumed and deduplicated `selected_roots` filter for Hive discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HiveRootSelection {
+    /// Whole configured database selected (subsumes any individual table selections).
+    AllTables,
+    /// Specific deduplicated table names selected within the configured database.
+    Tables(BTreeSet<String>),
+}
+
+impl HiveRootSelection {
+    /// Returns `true` if `table` is included in the selection.
+    #[must_use]
+    pub fn matches(&self, table: &str) -> bool {
+        match self {
+            Self::AllTables => true,
+            Self::Tables(tables) => tables.contains(table),
+        }
     }
 }
 
@@ -321,6 +365,82 @@ impl HiveConfig {
         let [database, table] =
             parse_table_uri(uri, "hive", &["hive", "hive2"], "/<database>/<table>", None)?;
         Ok(HiveTableKey { database, table })
+    }
+
+    /// Validates that `database` strictly matches `self.database`.
+    pub fn validate_database_access(&self, database: &str, field_name: &str) -> SdkResult<()> {
+        if database != self.database {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} database '{database}' does not match configured database '{}'",
+                self.database
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates a `list_children` `parent_key` (`None` or `{"database":"<cfg.database>"}`).
+    pub fn parse_parent_key(&self, parent_key: Option<&str>) -> SdkResult<()> {
+        let Some(pk) = parent_key else {
+            return Ok(());
+        };
+        let map = validate_json_object_key(pk, "parent_key")?;
+        if map.values().any(serde_json::Value::is_null) {
+            return Err(SdkError::invalid_argument(
+                "parent_key must not contain null values",
+            ));
+        }
+        let parsed: RawHiveParentKey = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(|err| {
+                SdkError::invalid_argument(format!(
+                    "hive parent_key must be a database key matching configured database: {err}"
+                ))
+            })?;
+        self.validate_database_access(&parsed.database, "parent_key")
+    }
+
+    /// Validates, deduplicates, and subsumes `selected_roots` for `discover_v2`.
+    pub fn parse_selected_roots(&self, roots: &[String]) -> SdkResult<HiveRootSelection> {
+        let _ = validate_selected_roots(roots)?;
+        let mut all_tables = false;
+        let mut tables = BTreeSet::new();
+        for root in roots {
+            let map = validate_json_object_key(root, "selected_roots")?;
+            if map.values().any(serde_json::Value::is_null) {
+                return Err(SdkError::invalid_argument(
+                    "selected_roots must not contain null values",
+                ));
+            }
+            let parsed: RawHiveSelectedRoot =
+                serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
+                    SdkError::invalid_argument(format!("invalid hive selected_roots entry: {err}"))
+                })?;
+            if let Some(ref db) = parsed.database {
+                self.validate_database_access(db, "selected_roots")?;
+            }
+            match (parsed.database, parsed.table) {
+                (Some(_), None) => {
+                    all_tables = true;
+                }
+                (_, Some(table)) => {
+                    if table.is_empty() {
+                        return Err(SdkError::invalid_argument(
+                            "selected_roots table must not be empty",
+                        ));
+                    }
+                    tables.insert(table);
+                }
+                (None, None) => {
+                    return Err(SdkError::invalid_argument(
+                        "hive selected_roots entry must specify 'database' or 'table'",
+                    ));
+                }
+            }
+        }
+        if all_tables {
+            Ok(HiveRootSelection::AllTables)
+        } else {
+            Ok(HiveRootSelection::Tables(tables))
+        }
     }
 
     /// Redacts secrets from an error message.

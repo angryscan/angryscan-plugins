@@ -186,6 +186,23 @@ pub fn format_ch_literal(value: &TypedKeyValue) -> SdkResult<String> {
     }
 }
 
+/// Builds the `system.databases` catalog listing query (without `COUNT(*)`).
+pub fn build_list_databases_query(databases: &[String]) -> SdkResult<String> {
+    let mut sql = String::from(
+        "SELECT name FROM system.databases \
+         WHERE name NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')",
+    );
+    if !databases.is_empty() {
+        let mut escaped = Vec::with_capacity(databases.len());
+        for db in databases {
+            escaped.push(escape_ch_string_literal(db)?);
+        }
+        let _ = write!(sql, " AND name IN ({})", escaped.join(", "));
+    }
+    sql.push_str(" ORDER BY name FORMAT JSONCompactEachRow");
+    Ok(sql)
+}
+
 /// Builds the `system.tables` discovery query.
 pub fn build_discover_tables_query(databases: &[String]) -> SdkResult<String> {
     let mut sql = String::from(
