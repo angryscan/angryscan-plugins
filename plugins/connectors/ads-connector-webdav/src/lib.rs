@@ -1,4 +1,4 @@
-//! `WebDAV` file/object connector plugin (`ADS_ABI_V1` v1.4).
+//! `WebDAV` file/object connector plugin (`ADS_ABI_V1` v1.5).
 
 pub mod client;
 pub mod config;
@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ads_connector_common::filter::compile_glob_filter;
 use ads_connector_common::hierarchy::{
-    is_within_path_prefix, paginate_entries_with_cancel, subsume_scoped_path_roots,
-    validate_list_request, validate_scoped_path_key,
+    is_within_path_prefix, paginate_entries_with_cancel, subsume_normalized_path_roots,
+    subsume_scoped_path_roots, validate_keyset_cursor, validate_list_request,
+    validate_scoped_path_key,
 };
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
 use ads_connector_common::uri::{extract_extension, extract_file_name};
@@ -23,7 +24,7 @@ use ads_plugin_sdk::traits::{
     OwnedRecordRow,
 };
 use ads_plugin_sdk::{
-    ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_LIST_CHILDREN,
+    ADS_ABI_MINOR_V1_5, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_LIST_CHILDREN,
     ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
     ADS_CONNECTOR_CAP_TEST_CONNECTION, ADS_CONNECTOR_CAP_WRITE_BACK, ConnectorCallCancel,
     ConnectorCancelToken, ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint,
@@ -434,6 +435,9 @@ impl WebDavConnector {
             None => self.config.root_path.clone(),
         };
 
+        // Pre-validate keyset cursor strictly before any WebDAV network call.
+        let _ = validate_keyset_cursor(&validated)?;
+
         let dir_url = self.config.build_resource_url(&dir_rel, true)?;
         let client = self.client.clone();
         let raw_entries = self
@@ -450,7 +454,15 @@ impl WebDavConnector {
             else {
                 continue;
             };
-            if rel_path == dir_rel || rel_path.is_empty() {
+            if rel_path == dir_rel {
+                if validated.parent_key.is_some() && !entry.is_collection {
+                    return Err(SdkError::invalid_argument(
+                        "WebDAV parent_key is not a collection",
+                    ));
+                }
+                continue;
+            }
+            if rel_path.is_empty() {
                 continue;
             }
             if !is_within_path_prefix(&dir_rel, &rel_path, false) {
@@ -595,28 +607,7 @@ impl WebDavConnector {
                 }
                 collapsed.push(norm);
             }
-            collapsed.sort_by(|a, b| {
-                let da = if a.is_empty() {
-                    0
-                } else {
-                    a.split('/').count()
-                };
-                let db = if b.is_empty() {
-                    0
-                } else {
-                    b.split('/').count()
-                };
-                da.cmp(&db).then_with(|| a.cmp(b))
-            });
-            let mut effective_roots: Vec<String> = Vec::with_capacity(collapsed.len());
-            for cand in collapsed {
-                if !effective_roots
-                    .iter()
-                    .any(|existing| is_within_path_prefix(existing, &cand, false))
-                {
-                    effective_roots.push(cand);
-                }
-            }
+            let effective_roots = subsume_normalized_path_roots(collapsed, false);
 
             for root in effective_roots {
                 if sink.is_cancelled() {
@@ -928,12 +919,14 @@ const fn effective_max_size(cfg_max: u64, ctx_max: u64) -> u64 {
     }
 }
 
+const PLUGIN_ABI_FLAGS: u32 = ADS_ABI_MINOR_V1_5;
+
 ads_plugin_sdk::export_native_plugin!(
     kind: connector,
     plugin: WebDavConnector,
     id: "ads-connector-webdav",
     version: env!("CARGO_PKG_VERSION"),
-    flags: ADS_ABI_MINOR_V1_4,
+    flags: PLUGIN_ABI_FLAGS,
 );
 
 #[cfg(test)]
@@ -2128,6 +2121,127 @@ mod tests {
         // 301 on /dav/hr -> fallback 207 on /dav/hr/ -> Depth:1 on /dav/hr/ (3 requests total, no duplicate for `./hr`)
         assert_eq!(reqs.len(), 3);
         drop(reqs);
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn exported_abi_flags_advertise_v1_5() {
+        assert_eq!(PLUGIN_ABI_FLAGS, ADS_ABI_MINOR_V1_5);
+        let entry: unsafe extern "C" fn(
+            *const ads_plugin_sdk::AdsHostApiV1,
+            *mut ads_plugin_sdk::AdsPluginDescriptorV1,
+        ) -> i32 = ads_plugin_entry_v1;
+        assert_ne!(entry as usize, 0);
+    }
+
+    #[test]
+    fn mock_webdav_list_children_rejects_file_parent_key_and_invalid_cursor_before_network() {
+        let srv_rt =
+            PluginTokioRuntime::new("dav-mock-f6-f12", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_webdav(&srv_rt, |req| {
+            assert_eq!(req.method, "PROPFIND");
+            match req.target.as_str() {
+                "/dav/corp/hr/doc.txt/" | "/dav/corp/hr/doc.txt" => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response>
+                        <D:href>/dav/corp/hr/doc.txt</D:href>
+                        <D:propstat>
+                          <D:prop><D:getcontentlength>42</D:getcontentlength></D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>"#,
+                ),
+                "/dav/corp/hr/" => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/corp/hr/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/corp/hr/a.txt</D:href><D:propstat><D:prop><D:getcontentlength>1</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/corp/hr/b.txt</D:href><D:propstat><D:prop><D:getcontentlength>2</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                    </D:multistatus>"#,
+                ),
+                _ => MockResp::text(404, "unexpected"),
+            }
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": format!("http://127.0.0.1:{port}/dav"),
+            "root_path": "corp/hr"
+        }));
+
+        // 1. File parent_key -> ADS_ERR_INVALID_ARGUMENT
+        let file_err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: Some("corp/hr/doc.txt"),
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("file parent_key must be rejected");
+        assert_eq!(
+            file_err.status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+
+        // Fetch a valid cursor for parent_key = None
+        let p1 = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 1,
+                },
+                || false,
+            )
+            .expect("page 1");
+        let valid_cursor = p1.next_cursor.expect("cursor");
+
+        // Clear recorded requests to verify 0 network calls on invalid/mismatched cursors
+        recorded.lock().expect("lock").clear();
+
+        // 2. Corrupted cursor -> ADS_ERR_CURSOR_INVALID with 0 HTTP requests
+        let bad_cursor_err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: Some("not-a-valid-cursor!!!"),
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("corrupted cursor must fail");
+        assert_eq!(
+            bad_cursor_err.status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+
+        // 3. Mismatched parent_key cursor -> ADS_ERR_CURSOR_INVALID with 0 HTTP requests
+        let foreign_cursor_err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: Some("corp/hr/sub"),
+                    prefix_filter: None,
+                    cursor: Some(&valid_cursor),
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("mismatched parent_key cursor must fail");
+        assert_eq!(
+            foreign_cursor_err.status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+
+        assert!(
+            recorded.lock().expect("lock").is_empty(),
+            "0 HTTP requests must be made for invalid or mismatched cursors"
+        );
         drop(srv_rt);
     }
 

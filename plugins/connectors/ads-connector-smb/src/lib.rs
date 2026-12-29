@@ -1,4 +1,4 @@
-//! Pure-Rust SMB2/SMB3 file/object connector plugin (`ADS_ABI_V1` v1.4).
+//! Pure-Rust SMB2/SMB3 file/object connector plugin (`ADS_ABI_V1` v1.5).
 
 pub mod client;
 pub mod config;
@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ads_connector_common::filter::compile_glob_filter;
 use ads_connector_common::hierarchy::{
-    is_within_path_prefix, paginate_entries_with_cancel, subsume_scoped_path_roots,
-    validate_list_request, validate_scoped_path_key,
+    paginate_entries_with_cancel, subsume_normalized_path_roots, subsume_scoped_path_roots,
+    validate_keyset_cursor, validate_list_request, validate_scoped_path_key,
 };
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
 use ads_connector_common::uri::{extract_extension, extract_file_name};
@@ -23,7 +23,7 @@ use ads_plugin_sdk::traits::{
     OwnedRecordRow,
 };
 use ads_plugin_sdk::{
-    ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_LIST_CHILDREN,
+    ADS_ABI_MINOR_V1_5, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_LIST_CHILDREN,
     ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
     ADS_CONNECTOR_CAP_TEST_CONNECTION, ADS_CONNECTOR_CAP_WRITE_BACK, ConnectorCallCancel,
     ConnectorCancelToken, ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint,
@@ -406,9 +406,7 @@ impl SmbConnector {
                 } else {
                     normalize_share_rel_path(&norm)?
                 };
-                if !collapsed.is_empty()
-                    && !is_within_path_prefix(&self.config.base_path, &collapsed, true)
-                {
+                if !collapsed.is_empty() && !self.config.is_within_base_path(&collapsed) {
                     return Err(SdkError::invalid_argument(
                         "parent_key escapes configured base_path",
                     ));
@@ -421,6 +419,9 @@ impl SmbConnector {
             }
             None => self.config.base_path.clone(),
         };
+
+        // Pre-validate keyset cursor strictly before any SMB backend call.
+        let _ = validate_keyset_cursor(&validated)?;
 
         // Guard against symlink / junction / DFS escape (including intermediate ancestors)
         // when parent_key is explicitly supplied.
@@ -462,7 +463,8 @@ impl SmbConnector {
                 continue;
             };
             if child_rel.is_empty()
-                || !is_within_path_prefix(&self.config.base_path, &child_rel, true)
+                || child_rel.to_lowercase() == target_dir.to_lowercase()
+                || !self.config.is_within_base_path(&child_rel)
             {
                 continue;
             }
@@ -544,36 +546,14 @@ impl SmbConnector {
                 } else {
                     normalize_share_rel_path(&root)?
                 };
-                if !norm.is_empty() && !is_within_path_prefix(&self.config.base_path, &norm, true) {
+                if !norm.is_empty() && !self.config.is_within_base_path(&norm) {
                     return Err(SdkError::invalid_argument(
                         "selected_roots escapes configured base_path",
                     ));
                 }
                 collapsed.push(norm);
             }
-            collapsed.sort_by(|a, b| {
-                let da = if a.is_empty() {
-                    0
-                } else {
-                    a.split('/').count()
-                };
-                let db = if b.is_empty() {
-                    0
-                } else {
-                    b.split('/').count()
-                };
-                da.cmp(&db)
-                    .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
-            });
-            let mut effective_roots: Vec<String> = Vec::with_capacity(collapsed.len());
-            for cand in collapsed {
-                if !effective_roots
-                    .iter()
-                    .any(|existing| is_within_path_prefix(existing, &cand, true))
-                {
-                    effective_roots.push(cand);
-                }
-            }
+            let effective_roots = subsume_normalized_path_roots(collapsed, true);
 
             for root in effective_roots {
                 if sink.is_cancelled() {
@@ -648,9 +628,7 @@ impl SmbConnector {
                 let Ok(child_rel) = normalize_share_rel_path(&joined_raw) else {
                     continue;
                 };
-                if child_rel.is_empty()
-                    || !is_within_path_prefix(&self.config.base_path, &child_rel, true)
-                {
+                if child_rel.is_empty() || !self.config.is_within_base_path(&child_rel) {
                     continue;
                 }
 
@@ -1010,12 +988,14 @@ const fn effective_max_size(cfg_max: u64, ctx_max: u64) -> u64 {
     }
 }
 
+const PLUGIN_ABI_FLAGS: u32 = ADS_ABI_MINOR_V1_5;
+
 ads_plugin_sdk::export_native_plugin!(
     kind: connector,
     plugin: SmbConnector,
     id: "ads-connector-smb",
     version: env!("CARGO_PKG_VERSION"),
-    flags: ADS_ABI_MINOR_V1_4,
+    flags: PLUGIN_ABI_FLAGS,
 );
 
 #[cfg(test)]
@@ -1111,6 +1091,13 @@ mod tests {
                 let f = st
                     .files
                     .get(rel_path)
+                    .or_else(|| {
+                        let lower = rel_path.to_lowercase();
+                        st.files
+                            .iter()
+                            .find(|(k, _)| k.to_lowercase() == lower)
+                            .map(|(_, v)| v)
+                    })
                     .ok_or_else(|| SdkError::not_found(format!("not found: {rel_path}")))?;
                 let meta = OpenedSmbMeta {
                     total_len: Some(f.data.len() as u64),
@@ -1134,6 +1121,13 @@ mod tests {
                 let f = st
                     .files
                     .get(rel_path)
+                    .or_else(|| {
+                        let lower = rel_path.to_lowercase();
+                        st.files
+                            .iter()
+                            .find(|(k, _)| k.to_lowercase() == lower)
+                            .map(|(_, v)| v)
+                    })
                     .ok_or_else(|| SdkError::not_found(format!("not found: {rel_path}")))?;
                 Ok(OpenedSmbMeta {
                     total_len: Some(f.data.len() as u64),
@@ -2391,6 +2385,263 @@ mod tests {
         assert_eq!(
             state.lock().expect("lock").list_dir_calls,
             vec!["corp/hr/sub"]
+        );
+    }
+
+    #[test]
+    fn exported_abi_flags_advertise_v1_5() {
+        assert_eq!(PLUGIN_ABI_FLAGS, ADS_ABI_MINOR_V1_5);
+        let entry: unsafe extern "C" fn(
+            *const ads_plugin_sdk::AdsHostApiV1,
+            *mut ads_plugin_sdk::AdsPluginDescriptorV1,
+        ) -> i32 = ads_plugin_entry_v1;
+        assert_ne!(entry as usize, 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn case_insensitive_base_path_end_to_end_across_v1_5_and_v1_4() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        {
+            let mut st = state.lock().expect("lock");
+            st.dirs.insert(
+                String::from("corp/hr/2026"),
+                vec![
+                    // Self entry (defensive F9 skip check)
+                    SmbDirEntry {
+                        name: String::from("."),
+                        size_bytes: 0,
+                        mtime_ns: None,
+                        file_id: 10,
+                        is_dir: true,
+                        is_reparse_point: false,
+                    },
+                    SmbDirEntry {
+                        name: String::from("report.txt"),
+                        size_bytes: 5,
+                        mtime_ns: Some(100),
+                        file_id: 11,
+                        is_dir: false,
+                        is_reparse_point: false,
+                    },
+                ],
+            );
+            st.files.insert(
+                String::from("corp/hr/2026/report.txt"),
+                MockFile {
+                    data: b"hello".to_vec(),
+                    mtime_ns: 100,
+                    file_id: 11,
+                    custom_etag: None,
+                },
+            );
+        }
+
+        let plugin = make_mock_plugin_with_base(Arc::clone(&state), "corp/hr");
+
+        // 1. list_children with uppercase parent_key inside lowercase base_path
+        let page = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: Some("CORP/HR/2026"),
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect("list_children uppercase");
+        assert_eq!(page.entries.len(), 1);
+        let listed_key = page.entries[0].opaque_key.clone();
+        assert_eq!(listed_key, "CORP/HR/2026/report.txt");
+
+        // 2. discover_v2 with uppercase selected_roots
+        let mut sink = PathSink::default();
+        plugin
+            .discover_objects_with_roots_sink(
+                0,
+                None,
+                None,
+                &[String::from("CORP/HR/2026")],
+                &mut sink,
+            )
+            .expect("discover_v2 uppercase");
+        assert_eq!(sink.paths, vec!["CORP/HR/2026/report.txt"]);
+
+        // 3. open_object_v2 accepts key returned by list_children / discover_v2
+        let opts = ConnectorOpenOptions {
+            mode: ConnectorOpenMode::Read,
+            read_plan_kind: 0,
+            fast_scan_max_rows: 0,
+            fast_scan_max_bytes: 0,
+            resume_cursor: None,
+            cancel: ConnectorCancelToken::none(),
+        };
+        let mut handle = plugin
+            .open_smb_handle(&listed_key, &opts)
+            .expect("open_object_v2 uppercase key");
+        let mut buf = [0u8; 16];
+        let n = plugin.read_bytes(&mut handle, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"hello");
+
+        // 4. resolve_uri_to_key accepts uppercase URI under base_path
+        let uri = plugin.config.format_object_uri(&listed_key);
+        let resolved = plugin
+            .config
+            .resolve_uri_to_key(&uri)
+            .expect("resolve uppercase URI");
+        assert_eq!(resolved, "CORP/HR/2026/report.txt");
+
+        // 5. write_object accepts uppercase key returned by list_children / discover_v2
+        let new_payload = b"updated!";
+        let mut reader = SliceReader {
+            data: new_payload,
+            pos: 0,
+        };
+        let mut backup_buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+        let mut backup_slice = MutableSlice::new(&mut backup_buf);
+        let write_req = ConnectorWriteRequest {
+            opaque_key: &listed_key,
+            total_bytes: new_payload.len() as u64,
+            content_type: None,
+            content_sha256: None,
+            expected_mtime_ns: None,
+            expected_size_bytes: None,
+            expected_etag: None,
+            create_backup_copy: false,
+            backup_ext: None,
+        };
+        let written = plugin
+            .write_object_with_reader(&write_req, &mut reader, &mut backup_slice)
+            .expect("write_object uppercase key");
+        assert_eq!(written.new_size_bytes, new_payload.len() as u64);
+
+        // 6. Out-of-base-path sibling prefix "CORP/HR2/x" is strictly rejected everywhere
+        assert_eq!(
+            plugin
+                .open_smb_handle("CORP/HR2/x", &opts)
+                .expect_err("open outside base_path")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+        let out_of_base_uri = plugin.config.format_object_uri("CORP/HR2/x");
+        assert_eq!(
+            plugin
+                .config
+                .resolve_uri_to_key(&out_of_base_uri)
+                .expect_err("resolve outside base_path")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+        let mut bad_reader = SliceReader { data: b"x", pos: 0 };
+        let mut bad_backup_buf = [std::mem::MaybeUninit::<u8>::uninit(); 64];
+        let mut bad_backup_slice = MutableSlice::new(&mut bad_backup_buf);
+        let bad_write = ConnectorWriteRequest {
+            opaque_key: "CORP/HR2/x",
+            total_bytes: 1,
+            content_type: None,
+            content_sha256: None,
+            expected_mtime_ns: None,
+            expected_size_bytes: None,
+            expected_etag: None,
+            create_backup_copy: false,
+            backup_ext: None,
+        };
+        assert_eq!(
+            plugin
+                .write_object_with_reader(&bad_write, &mut bad_reader, &mut bad_backup_slice)
+                .expect_err("write outside base_path")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+    }
+
+    #[test]
+    fn list_children_rejects_invalid_and_mismatched_cursor_before_backend_calls() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        {
+            let mut st = state.lock().expect("lock");
+            st.dirs.insert(
+                String::from("corp/hr"),
+                vec![
+                    SmbDirEntry {
+                        name: String::from("a.txt"),
+                        size_bytes: 1,
+                        mtime_ns: None,
+                        file_id: 1,
+                        is_dir: false,
+                        is_reparse_point: false,
+                    },
+                    SmbDirEntry {
+                        name: String::from("b.txt"),
+                        size_bytes: 2,
+                        mtime_ns: None,
+                        file_id: 2,
+                        is_dir: false,
+                        is_reparse_point: false,
+                    },
+                ],
+            );
+        }
+
+        let plugin = make_mock_plugin_with_base(Arc::clone(&state), "corp/hr");
+        let p1 = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 1,
+                },
+                || false,
+            )
+            .expect("page 1");
+        let valid_cursor = p1.next_cursor.expect("cursor");
+
+        {
+            let mut st = state.lock().expect("lock");
+            st.list_dir_calls.clear();
+            st.stat_entry_calls.clear();
+        }
+
+        // Corrupted cursor -> ADS_ERR_CURSOR_INVALID with 0 backend calls
+        let err_bad = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: Some("not-a-valid-cursor!!!"),
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("corrupted cursor");
+        assert_eq!(
+            err_bad.status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+
+        // Foreign cursor (mismatched parent_key) -> ADS_ERR_CURSOR_INVALID with 0 backend calls
+        let err_foreign = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: Some("corp/hr/sub"),
+                    prefix_filter: None,
+                    cursor: Some(&valid_cursor),
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("mismatched parent_key cursor");
+        assert_eq!(
+            err_foreign.status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+
+        let st = state.lock().expect("lock");
+        assert!(
+            st.list_dir_calls.is_empty() && st.stat_entry_calls.is_empty(),
+            "invalid/mismatched cursors must fail before any SMB backend call"
         );
     }
 

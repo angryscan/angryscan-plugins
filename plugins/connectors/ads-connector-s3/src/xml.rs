@@ -68,7 +68,6 @@ pub fn parse_list_objects_v2(xml: &str) -> SdkResult<ListObjectsPage> {
     let mut cur_size: Option<u64> = None;
     let mut cur_etag: Option<String> = None;
     let mut cur_last_modified: Option<String> = None;
-    let mut cur_common_prefix: Option<String> = None;
 
     loop {
         match reader.read_event() {
@@ -87,7 +86,6 @@ pub fn parse_list_objects_v2(xml: &str) -> SdkResult<ListObjectsPage> {
                     cur_last_modified = None;
                 } else if local == "CommonPrefixes" {
                     in_common_prefixes = true;
-                    cur_common_prefix = None;
                 } else {
                     current_tag = Some(local);
                     current_text.clear();
@@ -135,17 +133,6 @@ pub fn parse_list_objects_v2(xml: &str) -> SdkResult<ListObjectsPage> {
                     }
                     in_contents = false;
                 } else if local == "CommonPrefixes" {
-                    if let Some(prefix) = cur_common_prefix.take()
-                        && !prefix.is_empty()
-                    {
-                        if page.contents.len() + page.common_prefixes.len() >= MAX_LIST_PAGE_ENTRIES
-                        {
-                            return Err(SdkError::resource_limit(format!(
-                                "S3 ListObjectsV2 page exceeds MAX_LIST_PAGE_ENTRIES ({MAX_LIST_PAGE_ENTRIES})"
-                            )));
-                        }
-                        page.common_prefixes.push(prefix);
-                    }
                     in_common_prefixes = false;
                 } else if current_tag.as_deref() == Some(local.as_str()) {
                     let text = std::mem::take(&mut current_text);
@@ -175,8 +162,15 @@ pub fn parse_list_objects_v2(xml: &str) -> SdkResult<ListObjectsPage> {
                             _ => {}
                         }
                     } else if in_common_prefixes {
-                        if local == "Prefix" {
-                            cur_common_prefix = Some(text);
+                        if local == "Prefix" && !text.is_empty() {
+                            if page.contents.len() + page.common_prefixes.len()
+                                >= MAX_LIST_PAGE_ENTRIES
+                            {
+                                return Err(SdkError::resource_limit(format!(
+                                    "S3 ListObjectsV2 page exceeds MAX_LIST_PAGE_ENTRIES ({MAX_LIST_PAGE_ENTRIES})"
+                                )));
+                            }
+                            page.common_prefixes.push(text);
                         }
                     } else {
                         match local.as_str() {
@@ -413,5 +407,21 @@ mod tests {
         xml.push_str("</ListBucketResult>");
         let err = parse_list_objects_v2(&xml).expect_err("must enforce MAX_LIST_PAGE_ENTRIES");
         assert_eq!(err.status(), ads_plugin_sdk::error::ADS_ERR_RESOURCE_LIMIT);
+    }
+
+    #[test]
+    fn parses_multiple_prefixes_inside_single_common_prefixes_block() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>my-bucket</Name>
+  <IsTruncated>false</IsTruncated>
+  <CommonPrefixes>
+    <Prefix>corp/hr/2025/</Prefix>
+    <Prefix>corp/hr/2026/</Prefix>
+  </CommonPrefixes>
+</ListBucketResult>"#;
+
+        let page = parse_list_objects_v2(xml).expect("parse multiple prefixes");
+        assert_eq!(page.common_prefixes, vec!["corp/hr/2025/", "corp/hr/2026/"]);
     }
 }

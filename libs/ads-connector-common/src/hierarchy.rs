@@ -505,6 +505,41 @@ pub fn subsume_path_roots(roots: &[String], case_insensitive: bool) -> SdkResult
     subsume_scoped_path_roots(None, roots, case_insensitive)
 }
 
+/// Deduplicates and subsumes already-normalized relative POSIX path roots
+/// on strict `/` segment boundaries, returning them in deterministic order.
+#[must_use]
+pub fn subsume_normalized_path_roots(
+    normalized: Vec<String>,
+    case_insensitive: bool,
+) -> Vec<String> {
+    let mut keyed: Vec<(usize, String, String)> = normalized
+        .into_iter()
+        .map(|norm| {
+            let cmp_key = if case_insensitive {
+                norm.to_lowercase()
+            } else {
+                norm.clone()
+            };
+            let depth = path_segment_count(&norm);
+            (depth, cmp_key, norm)
+        })
+        .collect();
+
+    // Stable sort ensures ancestors always precede descendants and earlier input wins on case-insensitive ties.
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut kept: Vec<String> = Vec::with_capacity(keyed.len());
+    for (_, _, candidate) in keyed {
+        if !kept
+            .iter()
+            .any(|existing| is_within_path_prefix(existing, &candidate, case_insensitive))
+        {
+            kept.push(candidate);
+        }
+    }
+    kept
+}
+
 /// Validates, scopes against `root_prefix`, deduplicates, and subsumes path roots
 /// on strict `/` segment boundaries.
 ///
@@ -521,28 +556,9 @@ pub fn subsume_scoped_path_roots(
     let mut normalized = Vec::with_capacity(roots.len());
     for root in roots {
         let norm = validate_scoped_path_key(root_prefix, root, case_insensitive, "selected_roots")?;
-        let cmp_key = if case_insensitive {
-            norm.to_lowercase()
-        } else {
-            norm.clone()
-        };
-        let depth = path_segment_count(&norm);
-        normalized.push((depth, cmp_key, norm));
+        normalized.push(norm);
     }
-
-    // Stable sort ensures ancestors always precede descendants and earlier input wins on case-insensitive ties.
-    normalized.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    let mut kept: Vec<String> = Vec::with_capacity(normalized.len());
-    for (_, _, candidate) in normalized {
-        if !kept
-            .iter()
-            .any(|existing| is_within_path_prefix(existing, &candidate, case_insensitive))
-        {
-            kept.push(candidate);
-        }
-    }
-    Ok(kept)
+    Ok(subsume_normalized_path_roots(normalized, case_insensitive))
 }
 
 fn path_segment_count(normalized: &str) -> usize {
@@ -700,6 +716,24 @@ pub fn paginate_entries(
     )
 }
 
+/// Validates and decodes an optional keyset pagination cursor from a [`ValidatedListRequest`].
+///
+/// Call this before performing any remote/network listing so malformed or mismatched cursors
+/// fail fast with `ADS_ERR_CURSOR_INVALID` without issuing backend calls.
+pub fn validate_keyset_cursor(validated: &ValidatedListRequest<'_>) -> SdkResult<Option<String>> {
+    validated
+        .cursor
+        .map(|c| {
+            decode_list_cursor::<KeysetCursorState>(
+                c,
+                validated.parent_key,
+                validated.prefix_filter,
+            )
+            .map(|s| s.after_key)
+        })
+        .transpose()
+}
+
 /// Paginates `entries` with a custom cancellation predicate (useful for unit tests and async bridges).
 pub fn paginate_entries_with_cancel(
     entries: Vec<ConnectorChildEntry>,
@@ -712,17 +746,7 @@ pub fn paginate_entries_with_cancel(
     }
 
     let validated = validate_list_request(req)?;
-    let after_key = validated
-        .cursor
-        .map(|c| {
-            decode_list_cursor::<KeysetCursorState>(
-                c,
-                validated.parent_key,
-                validated.prefix_filter,
-            )
-            .map(|s| s.after_key)
-        })
-        .transpose()?;
+    let after_key = validate_keyset_cursor(&validated)?;
 
     let prefix_lc = validated.prefix_filter.and_then(|pf| {
         if case_insensitive_prefix {
@@ -1625,5 +1649,92 @@ mod tests {
         )
         .expect_err("cancelled during");
         assert_eq!(err_during.kind(), Some(SdkErrorKind::Cancelled));
+    }
+
+    #[test]
+    fn subsume_normalized_path_roots_deduplicates_and_subsumes_on_segment_boundaries() {
+        let cs = subsume_normalized_path_roots(
+            vec![
+                "a/b/c".to_owned(),
+                "a/b".to_owned(),
+                "a/b2".to_owned(),
+                "a/B".to_owned(),
+            ],
+            false,
+        );
+        assert_eq!(cs, vec!["a/B", "a/b", "a/b2"]);
+
+        let ci = subsume_normalized_path_roots(
+            vec![
+                "a/b/c".to_owned(),
+                "A/B".to_owned(),
+                "a/b".to_owned(),
+                "a/b2".to_owned(),
+            ],
+            true,
+        );
+        assert_eq!(ci, vec!["A/B", "a/b2"]);
+
+        let with_root = subsume_normalized_path_roots(vec!["a/b".to_owned(), String::new()], false);
+        assert_eq!(with_root, vec![""]);
+    }
+
+    #[test]
+    fn validate_keyset_cursor_checks_encoding_and_context_binding() {
+        let valid_cursor = encode_list_cursor(
+            Some("corp/hr"),
+            Some("2026"),
+            &KeysetCursorState {
+                after_key: "corp/hr/2026-a.txt".to_owned(),
+            },
+        )
+        .expect("encode cursor");
+
+        let ok_req = ConnectorListRequest {
+            parent_key: Some("corp/hr"),
+            prefix_filter: Some("2026"),
+            cursor: Some(&valid_cursor),
+            page_size: 10,
+        };
+        let validated = validate_list_request(&ok_req).expect("validate");
+        assert_eq!(
+            validate_keyset_cursor(&validated).expect("decode"),
+            Some("corp/hr/2026-a.txt".to_owned())
+        );
+
+        // No cursor -> Ok(None)
+        let none_req = ConnectorListRequest {
+            parent_key: Some("corp/hr"),
+            prefix_filter: None,
+            cursor: None,
+            page_size: 10,
+        };
+        assert_eq!(
+            validate_keyset_cursor(&validate_list_request(&none_req).expect("validate"))
+                .expect("none"),
+            None
+        );
+
+        // Corrupted cursor -> CursorInvalid
+        let bad_req = ConnectorListRequest {
+            parent_key: Some("corp/hr"),
+            prefix_filter: Some("2026"),
+            cursor: Some("not-valid-base64!!!"),
+            page_size: 10,
+        };
+        let err = validate_keyset_cursor(&validate_list_request(&bad_req).expect("validate"))
+            .expect_err("must reject corrupted cursor");
+        assert_eq!(err.kind(), Some(SdkErrorKind::CursorInvalid));
+
+        // Cursor bound to different parent_key -> CursorInvalid
+        let wrong_parent = ConnectorListRequest {
+            parent_key: Some("corp/finance"),
+            prefix_filter: Some("2026"),
+            cursor: Some(&valid_cursor),
+            page_size: 10,
+        };
+        let err2 = validate_keyset_cursor(&validate_list_request(&wrong_parent).expect("validate"))
+            .expect_err("must reject mismatched parent_key");
+        assert_eq!(err2.kind(), Some(SdkErrorKind::CursorInvalid));
     }
 }

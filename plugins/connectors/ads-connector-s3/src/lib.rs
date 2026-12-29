@@ -1,4 +1,4 @@
-//! S3 and S3-compatible object storage connector plugin (`ADS_ABI_V1` v1.4).
+//! S3 and S3-compatible object storage connector plugin (`ADS_ABI_V1` v1.5).
 
 pub mod client;
 pub mod config;
@@ -23,7 +23,7 @@ use ads_plugin_sdk::traits::{
     OwnedRecordRow,
 };
 use ads_plugin_sdk::{
-    ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_LIST_CHILDREN,
+    ADS_ABI_MINOR_V1_5, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_LIST_CHILDREN,
     ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
     ADS_CONNECTOR_CAP_TEST_CONNECTION, ADS_CONNECTOR_CAP_WRITE_BACK, ConnectorCallCancel,
     ConnectorCancelToken, ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint,
@@ -422,6 +422,14 @@ impl S3Connector {
             })
             .transpose()?;
 
+        if validated.prefix_filter.is_some_and(|pf| pf.contains('/')) {
+            return Ok(ConnectorListPage {
+                entries: Vec::new(),
+                next_cursor: None,
+                truncated: false,
+            });
+        }
+
         let max_keys = u32::try_from(validated.page_size).unwrap_or(1000);
         let mut seen_tokens: HashSet<String> = HashSet::new();
         if let Some(tok) = continuation_token.as_ref() {
@@ -495,6 +503,14 @@ impl S3Connector {
                 });
             }
 
+            if entries.len() > validated.page_size {
+                return Err(SdkError::io(format!(
+                    "S3 ListObjectsV2 ignored max-keys and returned {} entries (> page_size {})",
+                    entries.len(),
+                    validated.page_size
+                )));
+            }
+
             if entries.is_empty() && page.is_truncated {
                 let Some(next) = page.next_continuation_token else {
                     return Ok(ConnectorListPage {
@@ -514,6 +530,11 @@ impl S3Connector {
 
             let (next_cursor, truncated) = if page.is_truncated {
                 if let Some(next_tok) = page.next_continuation_token {
+                    if !seen_tokens.insert(next_tok.clone()) {
+                        return Err(SdkError::io(
+                            "S3 ListObjectsV2 returned duplicate NextContinuationToken (pagination loop)",
+                        ));
+                    }
                     let encoded = encode_list_cursor(
                         validated.parent_key,
                         validated.prefix_filter,
@@ -919,12 +940,14 @@ const fn effective_max_size(cfg_max: u64, ctx_max: u64) -> u64 {
     }
 }
 
+const PLUGIN_ABI_FLAGS: u32 = ADS_ABI_MINOR_V1_5;
+
 ads_plugin_sdk::export_native_plugin!(
     kind: connector,
     plugin: S3Connector,
     id: "ads-connector-s3",
     version: env!("CARGO_PKG_VERSION"),
-    flags: ADS_ABI_MINOR_V1_4,
+    flags: PLUGIN_ABI_FLAGS,
 );
 
 #[cfg(test)]
@@ -2421,6 +2444,131 @@ mod tests {
             .expect("dir root");
         let dir_keys: Vec<String> = sink_dir.items.into_iter().map(|i| i.opaque_key).collect();
         assert_eq!(dir_keys, vec!["corp/hr/inside.txt"]);
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn exported_abi_flags_advertise_v1_5() {
+        assert_eq!(PLUGIN_ABI_FLAGS, ADS_ABI_MINOR_V1_5);
+        let entry: unsafe extern "C" fn(
+            *const ads_plugin_sdk::AdsHostApiV1,
+            *mut ads_plugin_sdk::AdsPluginDescriptorV1,
+        ) -> i32 = ads_plugin_entry_v1;
+        assert_ne!(entry as usize, 0);
+    }
+
+    #[test]
+    fn mock_s3_list_children_handles_slash_prefix_filter_nonempty_token_loop_and_max_keys_overflow()
+    {
+        let srv_rt = PluginTokioRuntime::new("s3-mock-edge", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_s3(&srv_rt, |req| {
+            if req
+                .target
+                .contains("continuation-token=tok-repeat-nonempty")
+            {
+                return MockResp::text(
+                    200,
+                    r"<ListBucketResult>
+                      <IsTruncated>true</IsTruncated>
+                      <NextContinuationToken>tok-repeat-nonempty</NextContinuationToken>
+                      <Contents><Key>corp/hr/a.txt</Key><Size>5</Size></Contents>
+                    </ListBucketResult>",
+                );
+            }
+            // Server ignores max-keys=1 and returns 2 entries
+            MockResp::text(
+                200,
+                r"<ListBucketResult>
+                  <IsTruncated>true</IsTruncated>
+                  <NextContinuationToken>tok-next</NextContinuationToken>
+                  <Contents><Key>corp/hr/a.txt</Key><Size>5</Size></Contents>
+                  <Contents><Key>corp/hr/b.txt</Key><Size>6</Size></Contents>
+                </ListBucketResult>",
+            )
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "corp/hr/"
+        }));
+
+        // 1. prefix_filter containing '/' returns empty page immediately with 0 HTTP requests
+        let empty = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: Some("sub/file"),
+                    cursor: None,
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect("prefix_filter with slash returns empty page");
+        assert_eq!(empty.entries.len(), 0);
+        assert!(empty.next_cursor.is_none());
+        assert!(!empty.truncated);
+        assert!(
+            recorded.lock().expect("lock").is_empty(),
+            "prefix_filter containing '/' must not issue any HTTP requests"
+        );
+
+        // Still validates invalid cursor before returning empty page for slash prefix_filter
+        assert_eq!(
+            plugin
+                .list_children_with_cancel(
+                    &ConnectorListRequest {
+                        parent_key: None,
+                        prefix_filter: Some("sub/file"),
+                        cursor: Some("corrupted-cursor"),
+                        page_size: 10,
+                    },
+                    || false,
+                )
+                .expect_err("invalid cursor must still fail")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+        assert!(recorded.lock().expect("lock").is_empty());
+
+        // 2. Non-empty truncated page returning duplicate NextContinuationToken -> ADS_ERR_IO
+        let repeat_cursor = encode_list_cursor(
+            None,
+            None,
+            &S3ListCursorState {
+                continuation_token: String::from("tok-repeat-nonempty"),
+            },
+        )
+        .expect("cursor");
+        let loop_err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: Some(&repeat_cursor),
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("non-empty duplicate token must fail");
+        assert_eq!(loop_err.status(), ads_plugin_sdk::error::ADS_ERR_IO);
+
+        // 3. Server ignores max-keys=1 and returns 2 entries -> ADS_ERR_IO
+        let overflow_err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 1,
+                },
+                || false,
+            )
+            .expect_err("max-keys overflow must fail");
+        assert_eq!(overflow_err.status(), ads_plugin_sdk::error::ADS_ERR_IO);
+
         drop(srv_rt);
     }
 

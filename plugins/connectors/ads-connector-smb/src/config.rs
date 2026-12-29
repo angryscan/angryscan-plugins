@@ -201,16 +201,11 @@ impl SmbConfig {
         }
     }
 
-    /// Returns `true` iff `rel_path` is equal to or nested inside `self.base_path`.
+    /// Returns `true` iff `rel_path` is equal to or nested inside `self.base_path`
+    /// (case-insensitively on a strict `/` segment boundary, matching SMB/NTFS semantics).
     #[must_use]
     pub fn is_within_base_path(&self, rel_path: &str) -> bool {
-        if self.base_path.is_empty() {
-            return true;
-        }
-        rel_path == self.base_path
-            || rel_path
-                .strip_prefix(self.base_path.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
+        ads_connector_common::hierarchy::is_within_path_prefix(&self.base_path, rel_path, true)
     }
 
     /// Formats a canonical, credential-free `smb://host[:port]/share/<rel_path>` URI.
@@ -503,6 +498,36 @@ mod tests {
         assert_eq!(
             cfg.resolve_uri_to_key(&uri).expect("resolve"),
             "sub/doc.txt"
+        );
+    }
+
+    #[test]
+    fn base_path_check_is_case_insensitive_on_segment_boundary() {
+        let cfg = SmbConfig::from_json(
+            br#"{
+                "host": "files.corp.local",
+                "share": "data",
+                "base_path": "corp/hr"
+            }"#,
+        )
+        .expect("cfg");
+
+        assert!(cfg.is_within_base_path("corp/hr"));
+        assert!(cfg.is_within_base_path("CORP/HR"));
+        assert!(cfg.is_within_base_path("CORP/HR/2026/doc.txt"));
+        assert!(!cfg.is_within_base_path("CORP/HR2/doc.txt"));
+        assert!(!cfg.is_within_base_path("corp/finance/doc.txt"));
+
+        assert_eq!(
+            cfg.resolve_uri_to_key("smb://files.corp.local/data/CORP/HR/2026/doc.txt")
+                .expect("case-insensitive resolve"),
+            "CORP/HR/2026/doc.txt"
+        );
+        assert_eq!(
+            cfg.resolve_uri_to_key("smb://files.corp.local/data/CORP/HR2/doc.txt")
+                .expect_err("sibling prefix must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
         );
     }
 }
