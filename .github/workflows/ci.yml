@@ -5,10 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  ANGRYSCAN_REF: "main"
   PDFIUM_TAG: "chromium/8206"
   LIBARCHIVE_VERSION: "3.8.1"
   LIBARCHIVE_TARBALL_URL: "https://github.com/libarchive/libarchive/releases/download/v3.8.1/libarchive-3.8.1.tar.gz"
@@ -17,8 +20,70 @@ env:
   VECTORSCAN_TARBALL_SHA256: "8a035e5a7e769f3793d50645a17042bcd601a2f9835b32c535eae7b1a9b9f0e0"
 
 jobs:
+  resolve-angryscan:
+    name: Resolve angryscan core ref
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+    steps:
+      - name: Resolve sibling angryscan ref
+        id: resolve
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          REPO_URL: "https://github.com/angryscan/angryscan.git"
+          HEAD_REF: ${{ github.head_ref }}
+          IS_SAME_REPO_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          set -euo pipefail
+          REF="main"
+          SHA=""
+
+          resolve_exact_head() {
+            local target="$1"
+            local ls_out s r
+            ls_out="$(git ls-remote --heads "$REPO_URL" -- "$target")"
+            while IFS=$'\t' read -r s r; do
+              if [[ "$r" == "$target" ]]; then
+                printf '%s\n' "$s"
+                return 0
+              fi
+            done <<< "$ls_out"
+            return 0
+          }
+
+          if [[ "$IS_SAME_REPO_PR" == "true" && -n "$HEAD_REF" && "$HEAD_REF" != "main" ]]; then
+            SHA="$(resolve_exact_head "refs/heads/$HEAD_REF")"
+            if [[ -n "$SHA" ]]; then
+              REF="$HEAD_REF"
+            fi
+          fi
+
+          if [[ -z "$SHA" ]]; then
+            SHA="$(resolve_exact_head "refs/heads/main")"
+            if [[ -z "$SHA" ]]; then
+              echo "::error::Failed to resolve refs/heads/main on $REPO_URL"
+              exit 1
+            fi
+          fi
+
+          printf 'ref=%s\n' "$REF" >> "$GITHUB_OUTPUT"
+          SHORT_SHA="${SHA:0:12}"
+
+          {
+            echo "### Sibling \`angryscan/angryscan\` checkout"
+            echo "- **Ref:** \`$REF\`"
+            echo "- **Commit at resolve time:** [\`$SHORT_SHA\`](https://github.com/angryscan/angryscan/commit/$SHA)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$REF" != "main" ]]; then
+            echo "::warning::Testing against sibling branch angryscan/angryscan@$REF ($SHORT_SHA), not main. After merging angryscan PR (and deleting its branch), run 'Re-run all jobs' before merging."
+          fi
+
   license-and-rust:
     name: License Gate, Clippy, Tests & Dynamic Link Audit
+    needs: resolve-angryscan
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -33,7 +98,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: angryscan/angryscan
-          ref: ${{ env.ANGRYSCAN_REF }}
+          ref: ${{ needs.resolve-angryscan.outputs.ref }}
           path: angryscan
 
       - name: Install Vectorscan build dependencies (ragel, Boost headers)
@@ -405,6 +470,7 @@ jobs:
 
   macos-engine-plugin:
     name: macOS Engine Plugin (aarch64-apple-darwin)
+    needs: resolve-angryscan
     runs-on: macos-latest
     continue-on-error: true
     defaults:
@@ -420,7 +486,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: angryscan/angryscan
-          ref: ${{ env.ANGRYSCAN_REF }}
+          ref: ${{ needs.resolve-angryscan.outputs.ref }}
           path: angryscan
 
       - name: Setup Rust toolchain (stable)
@@ -549,6 +615,7 @@ jobs:
 
   windows-engine-plugin:
     name: Windows Engine Plugin (MSYS2 CLANG64 -> MSVC Host Smoke)
+    needs: resolve-angryscan
     runs-on: windows-latest
     defaults:
       run:
@@ -563,7 +630,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: angryscan/angryscan
-          ref: ${{ env.ANGRYSCAN_REF }}
+          ref: ${{ needs.resolve-angryscan.outputs.ref }}
           path: angryscan
 
       - name: Setup MSYS2 CLANG64 toolchain
@@ -900,6 +967,7 @@ jobs:
 
   connector-link-audit:
     name: Connector Link Audit (${{ matrix.os }})
+    needs: resolve-angryscan
     strategy:
       fail-fast: false
       matrix:
@@ -919,7 +987,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: angryscan/angryscan
-          ref: ${{ env.ANGRYSCAN_REF }}
+          ref: ${{ needs.resolve-angryscan.outputs.ref }}
           path: angryscan
 
       - name: Setup Rust toolchain (stable)
@@ -1122,6 +1190,7 @@ jobs:
 
   connector-integration:
     name: Connector Docker Integration (${{ matrix.group }})
+    needs: resolve-angryscan
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -1141,7 +1210,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: angryscan/angryscan
-          ref: ${{ env.ANGRYSCAN_REF }}
+          ref: ${{ needs.resolve-angryscan.outputs.ref }}
           path: angryscan
 
       - name: Setup Rust toolchain (stable)

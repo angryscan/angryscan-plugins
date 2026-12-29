@@ -1,8 +1,10 @@
 //! Configuration, validation, URI formatting/parsing, and error sanitization for MySQL/MariaDB.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
+use ads_connector_common::hierarchy::{validate_json_object_key, validate_selected_roots};
 use ads_connector_common::tls::TlsConfig;
 use ads_connector_common::uri::{format_table_uri, parse_table_uri, sanitize_connection_string};
 use ads_plugin_sdk::{SdkError, SdkResult};
@@ -35,6 +37,7 @@ pub enum TlsMode {
 
 /// Unique identifier for a discovered MySQL/MariaDB table or view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MySqlTableKey {
     /// Table or view name within the configured database.
     pub table: String,
@@ -49,7 +52,13 @@ impl MySqlTableKey {
 
     /// Decodes an opaque JSON key back into a [`MySqlTableKey`].
     pub fn from_opaque_key(raw: &str) -> SdkResult<Self> {
-        let key: Self = serde_json::from_str(raw).map_err(|err| {
+        let map = validate_json_object_key(raw, "opaque_key")?;
+        if map.values().any(serde_json::Value::is_null) {
+            return Err(SdkError::invalid_argument(
+                "opaque_key must not contain null values",
+            ));
+        }
+        let key: Self = serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
             SdkError::invalid_argument(format!("invalid opaque table key: {err}"))
         })?;
         if key.table.is_empty() {
@@ -58,6 +67,41 @@ impl MySqlTableKey {
             ));
         }
         Ok(key)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMySqlParentKey {
+    database: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMySqlSelectedRoot {
+    #[serde(default)]
+    database: Option<String>,
+    #[serde(default)]
+    table: Option<String>,
+}
+
+/// Subsumed and deduplicated `selected_roots` filter for MySQL/MariaDB discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MySqlRootSelection {
+    /// Whole configured database selected (subsumes any individual table selections).
+    AllTables,
+    /// Specific deduplicated table names selected within the configured database.
+    Tables(BTreeSet<String>),
+}
+
+impl MySqlRootSelection {
+    /// Returns `true` if `table` is included in the selection.
+    #[must_use]
+    pub fn matches(&self, table: &str) -> bool {
+        match self {
+            Self::AllTables => true,
+            Self::Tables(tables) => tables.contains(table),
+        }
     }
 }
 
@@ -246,6 +290,82 @@ impl MySqlConfig {
             Some(&self.database),
         )?;
         Ok(MySqlTableKey { table })
+    }
+
+    /// Validates a `list_children` `parent_key` (`None` or `{"database":"<cfg.database>"}`).
+    pub fn parse_parent_key(&self, parent_key: Option<&str>) -> SdkResult<()> {
+        let Some(pk) = parent_key else {
+            return Ok(());
+        };
+        let map = validate_json_object_key(pk, "parent_key")?;
+        if map.values().any(serde_json::Value::is_null) {
+            return Err(SdkError::invalid_argument(
+                "parent_key must not contain null values",
+            ));
+        }
+        let parsed: RawMySqlParentKey = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(|err| {
+                SdkError::invalid_argument(format!(
+                    "mysql parent_key must be a database key matching configured database: {err}"
+                ))
+            })?;
+        if parsed.database != self.database {
+            return Err(SdkError::invalid_argument(format!(
+                "parent_key database '{}' does not match configured database '{}'",
+                parsed.database, self.database
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates, deduplicates, and subsumes `selected_roots` for `discover_v2`.
+    pub fn parse_selected_roots(&self, roots: &[String]) -> SdkResult<MySqlRootSelection> {
+        let _ = validate_selected_roots(roots)?;
+        let mut all_tables = false;
+        let mut tables = BTreeSet::new();
+        for root in roots {
+            let map = validate_json_object_key(root, "selected_roots")?;
+            if map.values().any(serde_json::Value::is_null) {
+                return Err(SdkError::invalid_argument(
+                    "selected_roots must not contain null values",
+                ));
+            }
+            let parsed: RawMySqlSelectedRoot =
+                serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
+                    SdkError::invalid_argument(format!("invalid mysql selected_roots entry: {err}"))
+                })?;
+            if let Some(ref db) = parsed.database
+                && db != &self.database
+            {
+                return Err(SdkError::invalid_argument(format!(
+                    "selected_roots database '{db}' does not match configured database '{}'",
+                    self.database
+                )));
+            }
+            match (parsed.database, parsed.table) {
+                (Some(_), None) => {
+                    all_tables = true;
+                }
+                (_, Some(table)) => {
+                    if table.is_empty() {
+                        return Err(SdkError::invalid_argument(
+                            "selected_roots table must not be empty",
+                        ));
+                    }
+                    tables.insert(table);
+                }
+                (None, None) => {
+                    return Err(SdkError::invalid_argument(
+                        "mysql selected_roots entry must specify 'database' or 'table'",
+                    ));
+                }
+            }
+        }
+        if all_tables {
+            Ok(MySqlRootSelection::AllTables)
+        } else {
+            Ok(MySqlRootSelection::Tables(tables))
+        }
     }
 
     /// Redacts secrets and connection-string passwords from an error message.

@@ -1,4 +1,4 @@
-//! S3 and S3-compatible object storage connector plugin (`ADS_ABI_V1` v1.4).
+//! S3 and S3-compatible object storage connector plugin (`ADS_ABI_V1` v1.5).
 
 pub mod client;
 pub mod config;
@@ -10,6 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ads_connector_common::filter::compile_glob_filter;
+use ads_connector_common::hierarchy::{
+    decode_list_cursor, encode_list_cursor, is_within_path_prefix, normalize_relative_path,
+    subsume_scoped_path_roots, validate_list_request, validate_scoped_path_key,
+};
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
 use ads_connector_common::uri::{extract_extension, extract_file_name};
 use ads_plugin_sdk::traits::{
@@ -19,11 +23,14 @@ use ads_plugin_sdk::traits::{
     OwnedRecordRow,
 };
 use ads_plugin_sdk::{
-    ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
+    ADS_ABI_MINOR_V1_5, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_LIST_CHILDREN,
+    ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
     ADS_CONNECTOR_CAP_TEST_CONNECTION, ADS_CONNECTOR_CAP_WRITE_BACK, ConnectorCallCancel,
-    ConnectorCancelToken, HostContext, SdkError, SdkResult,
+    ConnectorCancelToken, ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint,
+    ConnectorListPage, ConnectorListRequest, HostContext, SdkError, SdkResult,
 };
 use reqwest::Response;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
@@ -38,6 +45,11 @@ const DEFAULT_BACKUP_EXT: &str = ".bak";
 const MAX_DISCOVER_PAGES: usize = 10_000;
 /// Chunk size for reading `ConnectorWriteReader`.
 const WRITE_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct S3ListCursorState {
+    continuation_token: String,
+}
 
 /// Native S3 / S3-compatible object storage connector plugin.
 pub struct S3Connector {
@@ -133,7 +145,9 @@ impl ConnectorPlugin for S3Connector {
             cap_flags: ADS_CONNECTOR_CAP_BYTE_READ
                 | ADS_CONNECTOR_CAP_RANDOM_ACCESS
                 | ADS_CONNECTOR_CAP_WRITE_BACK
-                | ADS_CONNECTOR_CAP_TEST_CONNECTION,
+                | ADS_CONNECTOR_CAP_TEST_CONNECTION
+                | ADS_CONNECTOR_CAP_LIST_CHILDREN
+                | ADS_CONNECTOR_CAP_MULTI_ROOT,
             max_concurrent_opens: 8,
             uri_schemes: vec![String::from("s3"), String::from("s3a")],
         }
@@ -150,7 +164,7 @@ impl ConnectorPlugin for S3Connector {
     }
 
     fn discover(&self, callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
-        self.discover_objects(0, None, None, callbacks)
+        self.discover_objects_with_roots_sink(0, None, None, &[], callbacks)
     }
 
     fn discover_v2(
@@ -159,12 +173,22 @@ impl ConnectorPlugin for S3Connector {
         ctx: &ConnectorDiscoverContext<'_>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
-        self.discover_objects(
+        self.discover_objects_with_roots_sink(
             ctx.max_file_size_bytes,
             ctx.include_globs_json,
             ctx.exclude_globs_json,
+            &ctx.selected_roots,
             callbacks,
         )
+    }
+
+    fn list_children(
+        &self,
+        _host: &HostContext<'_>,
+        req: &ConnectorListRequest<'_>,
+        cancel: &ConnectorCallCancel<'_>,
+    ) -> SdkResult<ConnectorListPage> {
+        self.list_children_with_cancel(req, || cancel.is_cancelled())
     }
 
     fn open_object(
@@ -338,7 +362,7 @@ impl ConnectorPlugin for S3Connector {
 impl S3Connector {
     fn test_connection_detail<C: Fn() -> bool>(&self, is_cancelled: C) -> SdkResult<String> {
         let client = self.client.clone();
-        let prefix = self.config.prefix.clone();
+        let prefix = self.config.normalized_query_prefix();
         let _page = self.runtime.block_on_cancellable(
             client.list_objects_v2(Some(&prefix), None, Some(1), &is_cancelled),
             &is_cancelled,
@@ -349,26 +373,219 @@ impl S3Connector {
         ))
     }
 
-    fn discover_objects(
+    #[allow(clippy::too_many_lines)]
+    fn list_children_with_cancel<C: Fn() -> bool>(
         &self,
-        ctx_max_file_size: u64,
-        include_globs_json: Option<&str>,
-        exclude_globs_json: Option<&str>,
-        callbacks: &mut DiscoverCallbacks<'_>,
-    ) -> SdkResult<()> {
-        self.discover_objects_with_sink(
-            ctx_max_file_size,
-            include_globs_json,
-            exclude_globs_json,
-            callbacks,
-        )
+        req: &ConnectorListRequest<'_>,
+        is_cancelled: C,
+    ) -> SdkResult<ConnectorListPage> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("S3 list_children cancelled"));
+        }
+        let validated = validate_list_request(req)?;
+        let norm_cfg_prefix = normalize_relative_path(&self.config.prefix);
+        let cfg_prefix_opt = (!norm_cfg_prefix.is_empty()).then_some(norm_cfg_prefix.as_str());
+
+        let dir_prefix = match validated.parent_key {
+            Some(pk) => {
+                let norm_parent =
+                    validate_scoped_path_key(cfg_prefix_opt, pk, false, "parent_key")?;
+                if norm_parent.is_empty() {
+                    String::new()
+                } else {
+                    format!("{norm_parent}/")
+                }
+            }
+            None => {
+                if norm_cfg_prefix.is_empty() {
+                    String::new()
+                } else {
+                    format!("{norm_cfg_prefix}/")
+                }
+            }
+        };
+
+        let query_prefix = match validated.prefix_filter {
+            Some(pf) => format!("{dir_prefix}{pf}"),
+            None => dir_prefix.clone(),
+        };
+
+        let mut continuation_token: Option<String> = validated
+            .cursor
+            .map(|c| {
+                decode_list_cursor::<S3ListCursorState>(
+                    c,
+                    validated.parent_key,
+                    validated.prefix_filter,
+                )
+                .map(|s| s.continuation_token)
+            })
+            .transpose()?;
+
+        if validated.prefix_filter.is_some_and(|pf| pf.contains('/')) {
+            return Ok(ConnectorListPage {
+                entries: Vec::new(),
+                next_cursor: None,
+                truncated: false,
+            });
+        }
+
+        let max_keys = u32::try_from(validated.page_size).unwrap_or(1000);
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        if let Some(tok) = continuation_token.as_ref() {
+            seen_tokens.insert(tok.clone());
+        }
+
+        for _ in 0..MAX_DISCOVER_PAGES {
+            if is_cancelled() {
+                return Err(SdkError::cancelled("S3 list_children cancelled"));
+            }
+            let client = self.client.clone();
+            let cur_tok = continuation_token.clone();
+            let page = self.runtime.block_on_cancellable(
+                client.list_objects_v2_delimited(
+                    Some(&query_prefix),
+                    Some("/"),
+                    cur_tok.as_deref(),
+                    Some(max_keys),
+                    &is_cancelled,
+                ),
+                &is_cancelled,
+            )?;
+
+            let mut entries = Vec::with_capacity(page.common_prefixes.len() + page.contents.len());
+
+            for cp in page.common_prefixes {
+                if is_cancelled() {
+                    return Err(SdkError::cancelled("S3 list_children cancelled"));
+                }
+                if cp == dir_prefix {
+                    continue;
+                }
+                let Some(suffix) = cp.strip_prefix(&dir_prefix) else {
+                    continue;
+                };
+                let display_name = suffix.trim_end_matches('/').to_owned();
+                if display_name.is_empty() || display_name.contains('/') {
+                    continue;
+                }
+                entries.push(ConnectorChildEntry {
+                    kind: ConnectorChildKind::Prefix,
+                    has_children_hint: ConnectorHasChildrenHint::True,
+                    item_count_hint: None,
+                    size_bytes: None,
+                    opaque_key: cp,
+                    display_name,
+                });
+            }
+
+            for entry in page.contents {
+                if is_cancelled() {
+                    return Err(SdkError::cancelled("S3 list_children cancelled"));
+                }
+                if entry.key == dir_prefix || (entry.key.ends_with('/') && entry.size == 0) {
+                    continue;
+                }
+                let Some(suffix) = entry.key.strip_prefix(&dir_prefix) else {
+                    continue;
+                };
+                if suffix.is_empty() || suffix.contains('/') {
+                    continue;
+                }
+                let display_name = suffix.to_owned();
+                entries.push(ConnectorChildEntry {
+                    kind: ConnectorChildKind::File,
+                    has_children_hint: ConnectorHasChildrenHint::False,
+                    item_count_hint: None,
+                    size_bytes: Some(entry.size),
+                    opaque_key: entry.key,
+                    display_name,
+                });
+            }
+
+            if entries.len() > validated.page_size {
+                return Err(SdkError::io(format!(
+                    "S3 ListObjectsV2 ignored max-keys and returned {} entries (> page_size {})",
+                    entries.len(),
+                    validated.page_size
+                )));
+            }
+
+            if entries.is_empty() && page.is_truncated {
+                let Some(next) = page.next_continuation_token else {
+                    return Ok(ConnectorListPage {
+                        entries,
+                        next_cursor: None,
+                        truncated: false,
+                    });
+                };
+                if !seen_tokens.insert(next.clone()) {
+                    return Err(SdkError::io(
+                        "S3 ListObjectsV2 returned duplicate NextContinuationToken (pagination loop)",
+                    ));
+                }
+                continuation_token = Some(next);
+                continue;
+            }
+
+            let (next_cursor, truncated) = if page.is_truncated {
+                if let Some(next_tok) = page.next_continuation_token {
+                    if !seen_tokens.insert(next_tok.clone()) {
+                        return Err(SdkError::io(
+                            "S3 ListObjectsV2 returned duplicate NextContinuationToken (pagination loop)",
+                        ));
+                    }
+                    let encoded = encode_list_cursor(
+                        validated.parent_key,
+                        validated.prefix_filter,
+                        &S3ListCursorState {
+                            continuation_token: next_tok,
+                        },
+                    )?;
+                    (Some(encoded), true)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+
+            return Ok(ConnectorListPage {
+                entries,
+                next_cursor,
+                truncated,
+            });
+        }
+
+        Err(SdkError::resource_limit(format!(
+            "S3 list_children exceeded MAX_DISCOVER_PAGES ({MAX_DISCOVER_PAGES}) while skipping placeholder pages"
+        )))
     }
 
+    #[cfg(test)]
     fn discover_objects_with_sink<S: DiscoverSink>(
         &self,
         ctx_max_file_size: u64,
         include_globs_json: Option<&str>,
         exclude_globs_json: Option<&str>,
+        sink: &mut S,
+    ) -> SdkResult<()> {
+        self.discover_objects_with_roots_sink(
+            ctx_max_file_size,
+            include_globs_json,
+            exclude_globs_json,
+            &[],
+            sink,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn discover_objects_with_roots_sink<S: DiscoverSink>(
+        &self,
+        ctx_max_file_size: u64,
+        include_globs_json: Option<&str>,
+        exclude_globs_json: Option<&str>,
+        selected_roots: &[String],
         sink: &mut S,
     ) -> SdkResult<()> {
         let filter = compile_glob_filter(
@@ -379,75 +596,142 @@ impl S3Connector {
         )?;
         let max_size = effective_max_size(self.config.max_file_size_bytes, ctx_max_file_size);
 
-        let mut token: Option<String> = None;
-        let mut seen_tokens: HashSet<String> = HashSet::new();
-        for _ in 0..MAX_DISCOVER_PAGES {
-            if sink.is_cancelled() {
-                return Err(SdkError::cancelled("S3 discovery cancelled"));
+        let norm_cfg_prefix = normalize_relative_path(&self.config.prefix);
+        let cfg_query_prefix = self.config.normalized_query_prefix();
+        let root_plans: Vec<(String, String)> = if selected_roots.is_empty() {
+            vec![(String::new(), cfg_query_prefix.clone())]
+        } else {
+            let cfg_prefix_opt = (!norm_cfg_prefix.is_empty()).then_some(norm_cfg_prefix.as_str());
+            let subsumed = subsume_scoped_path_roots(cfg_prefix_opt, selected_roots, false)?;
+            let mut has_with_slash: HashSet<String> = HashSet::new();
+            let mut has_without_slash: HashSet<String> = HashSet::new();
+            for raw in selected_roots {
+                let norm = normalize_relative_path(raw);
+                if raw.ends_with('/') {
+                    has_with_slash.insert(norm);
+                } else {
+                    has_without_slash.insert(norm);
+                }
             }
-            let client = self.client.clone();
-            let prefix = self.config.prefix.clone();
-            let cur_tok = token.clone();
-            let page = self.runtime.block_on_cancellable(
-                client.list_objects_v2(Some(&prefix), cur_tok.as_deref(), None, || {
-                    sink.is_cancelled()
-                }),
-                || sink.is_cancelled(),
-            )?;
+            subsumed
+                .into_iter()
+                .map(|root_norm| {
+                    let query_prefix = if root_norm.is_empty() {
+                        cfg_query_prefix.clone()
+                    } else if (has_with_slash.contains(&root_norm)
+                        && !has_without_slash.contains(&root_norm))
+                        || (root_norm == norm_cfg_prefix && self.config.prefix.ends_with('/'))
+                    {
+                        format!("{root_norm}/")
+                    } else {
+                        root_norm.clone()
+                    };
+                    (root_norm, query_prefix)
+                })
+                .collect()
+        };
 
-            for entry in page.contents {
+        let mut seen_keys: HashSet<String> = HashSet::new();
+
+        for (root_norm, query_prefix) in root_plans {
+            let mut token: Option<String> = None;
+            let mut seen_tokens: HashSet<String> = HashSet::new();
+            let mut completed_root = false;
+
+            for _ in 0..MAX_DISCOVER_PAGES {
                 if sink.is_cancelled() {
                     return Err(SdkError::cancelled("S3 discovery cancelled"));
                 }
-                // Skip S3 directory placeholder objects.
-                if entry.key.ends_with('/') && entry.size == 0 {
-                    continue;
-                }
-                if max_size > 0 && entry.size > max_size {
-                    continue;
-                }
-                if !filter.is_allowed(&entry.key) {
-                    continue;
-                }
-                let uri = self.config.format_object_uri(&entry.key);
-                let source_id = format!("{}/{}", self.config.bucket, entry.key);
-                let file_name = extract_file_name(&entry.key);
-                let extension = file_name.and_then(extract_extension);
-                let mtime_ns = entry
-                    .last_modified
-                    .as_deref()
-                    .and_then(parse_http_or_rfc3339_ns);
+                let client = self.client.clone();
+                let cur_tok = token.clone();
+                let page = self.runtime.block_on_cancellable(
+                    client.list_objects_v2(Some(&query_prefix), cur_tok.as_deref(), None, || {
+                        sink.is_cancelled()
+                    }),
+                    || sink.is_cancelled(),
+                )?;
 
-                sink.emit_object(&DiscoveredObject {
-                    uri: &uri,
-                    source_id: &source_id,
-                    total_bytes: entry.size,
-                    mtime_ns,
-                    file_name,
-                    extension: extension.as_deref(),
-                    mime_hint: None,
-                    opaque_key: &entry.key,
-                    etag_or_inode: entry.etag.as_deref(),
-                    content_sha256: None,
-                })?;
+                for entry in page.contents {
+                    if sink.is_cancelled() {
+                        return Err(SdkError::cancelled("S3 discovery cancelled"));
+                    }
+                    // Skip S3 directory placeholder objects.
+                    if entry.key.ends_with('/') && entry.size == 0 {
+                        continue;
+                    }
+                    if !root_norm.is_empty()
+                        && !is_within_path_prefix(&root_norm, &entry.key, false)
+                    {
+                        continue;
+                    }
+                    if !norm_cfg_prefix.is_empty() {
+                        if entry.key.starts_with('/') {
+                            continue;
+                        }
+                        let norm_entry_key = normalize_relative_path(&entry.key);
+                        if !is_within_path_prefix(&norm_cfg_prefix, &norm_entry_key, false) {
+                            continue;
+                        }
+                        if self.config.prefix.ends_with('/') && norm_entry_key == norm_cfg_prefix {
+                            continue;
+                        }
+                    }
+                    if !seen_keys.insert(entry.key.clone()) {
+                        continue;
+                    }
+                    if max_size > 0 && entry.size > max_size {
+                        continue;
+                    }
+                    if !filter.is_allowed(&entry.key) {
+                        continue;
+                    }
+                    let uri = self.config.format_object_uri(&entry.key);
+                    let source_id = format!("{}/{}", self.config.bucket, entry.key);
+                    let file_name = extract_file_name(&entry.key);
+                    let extension = file_name.and_then(extract_extension);
+                    let mtime_ns = entry
+                        .last_modified
+                        .as_deref()
+                        .and_then(parse_http_or_rfc3339_ns);
+
+                    sink.emit_object(&DiscoveredObject {
+                        uri: &uri,
+                        source_id: &source_id,
+                        total_bytes: entry.size,
+                        mtime_ns,
+                        file_name,
+                        extension: extension.as_deref(),
+                        mime_hint: None,
+                        opaque_key: &entry.key,
+                        etag_or_inode: entry.etag.as_deref(),
+                        content_sha256: None,
+                    })?;
+                }
+
+                if !page.is_truncated {
+                    completed_root = true;
+                    break;
+                }
+                let Some(next) = page.next_continuation_token else {
+                    completed_root = true;
+                    break;
+                };
+                if !seen_tokens.insert(next.clone()) {
+                    return Err(SdkError::io(
+                        "S3 ListObjectsV2 returned duplicate NextContinuationToken (pagination loop)",
+                    ));
+                }
+                token = Some(next);
             }
 
-            if !page.is_truncated {
-                return Ok(());
+            if !completed_root {
+                return Err(SdkError::resource_limit(format!(
+                    "S3 ListObjectsV2 exceeded MAX_DISCOVER_PAGES ({MAX_DISCOVER_PAGES}) while still truncated"
+                )));
             }
-            let Some(next) = page.next_continuation_token else {
-                return Ok(());
-            };
-            if !seen_tokens.insert(next.clone()) {
-                return Err(SdkError::io(
-                    "S3 ListObjectsV2 returned duplicate NextContinuationToken (pagination loop)",
-                ));
-            }
-            token = Some(next);
         }
-        Err(SdkError::resource_limit(format!(
-            "S3 ListObjectsV2 exceeded MAX_DISCOVER_PAGES ({MAX_DISCOVER_PAGES}) while still truncated"
-        )))
+
+        Ok(())
     }
 
     fn open_s3_handle(
@@ -455,11 +739,7 @@ impl S3Connector {
         opaque_key: &str,
         opts: &ConnectorOpenOptions<'_>,
     ) -> SdkResult<S3ObjectHandle> {
-        if opaque_key.is_empty() {
-            return Err(SdkError::invalid_argument(
-                "S3 opaque_key must not be empty",
-            ));
-        }
+        self.config.validate_key_within_prefix(opaque_key)?;
         if opts.mode == ConnectorOpenMode::RecordStream {
             return Err(SdkError::unsupported(
                 "S3 file_object connector does not support RecordStream mode",
@@ -522,11 +802,7 @@ impl S3Connector {
         if reader.is_cancelled() {
             return Err(SdkError::cancelled("S3 write cancelled before start"));
         }
-        if req.opaque_key.is_empty() {
-            return Err(SdkError::invalid_argument(
-                "S3 write opaque_key must not be empty",
-            ));
-        }
+        self.config.validate_key_within_prefix(req.opaque_key)?;
 
         // Validate backup_uri capacity STRICTLY BEFORE any remote mutation (CopyObject / PutObject).
         let backup_plan = if req.create_backup_copy {
@@ -537,6 +813,7 @@ impl S3Connector {
                 ));
             }
             let backup_key = format!("{}{ext}", req.opaque_key);
+            self.config.validate_key_within_prefix(&backup_key)?;
             let backup_uri_str = self.config.format_object_uri(&backup_key);
             if backup_uri.capacity() < backup_uri_str.len() {
                 return Err(backup_uri.report_required_len(backup_uri_str.len()));
@@ -660,12 +937,14 @@ const fn effective_max_size(cfg_max: u64, ctx_max: u64) -> u64 {
     }
 }
 
+const PLUGIN_ABI_FLAGS: u32 = ADS_ABI_MINOR_V1_5;
+
 ads_plugin_sdk::export_native_plugin!(
     kind: connector,
     plugin: S3Connector,
     id: "ads-connector-s3",
     version: env!("CARGO_PKG_VERSION"),
-    flags: ADS_ABI_MINOR_V1_4,
+    flags: PLUGIN_ABI_FLAGS,
 );
 
 #[cfg(test)]
@@ -928,6 +1207,8 @@ mod tests {
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_RANDOM_ACCESS, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_WRITE_BACK, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_TEST_CONNECTION, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_LIST_CHILDREN, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_MULTI_ROOT, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_RECORD_STREAM, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_CURSOR_RESUME, 0);
         assert_eq!(caps.uri_schemes, vec!["s3", "s3a"]);
@@ -1693,6 +1974,717 @@ mod tests {
                 .expect("meta")
                 .supports_random_access
         );
+
+        drop(srv_rt);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mock_s3_list_children_delimited_pagination_prefix_filter_and_validation() {
+        let srv_rt = PluginTokioRuntime::new("s3-mock-lc", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_s3(&srv_rt, |req| {
+            assert!(
+                req.target.contains("delimiter=%2F"),
+                "expected delimiter=/ in {}",
+                req.target
+            );
+            if req.target.contains("prefix=corp%2Fhr%2Frep") {
+                return MockResp::text(
+                    200,
+                    r"<ListBucketResult>
+                      <Prefix>corp/hr/rep</Prefix>
+                      <IsTruncated>false</IsTruncated>
+                      <Contents><Key>corp/hr/report.csv</Key><Size>42</Size></Contents>
+                    </ListBucketResult>",
+                );
+            }
+            if req.target.contains("continuation-token=tok-2") {
+                return MockResp::text(
+                    200,
+                    r"<ListBucketResult>
+                      <Prefix>corp/hr/</Prefix>
+                      <IsTruncated>false</IsTruncated>
+                      <Contents><Key>corp/hr/readme.txt</Key><Size>15</Size></Contents>
+                    </ListBucketResult>",
+                );
+            }
+            // Page 1: includes 0-byte directory placeholder (must be skipped) + CommonPrefix
+            MockResp::text(
+                200,
+                r"<ListBucketResult>
+                  <Prefix>corp/hr/</Prefix>
+                  <IsTruncated>true</IsTruncated>
+                  <NextContinuationToken>tok-2</NextContinuationToken>
+                  <Contents><Key>corp/hr/</Key><Size>0</Size></Contents>
+                  <CommonPrefixes><Prefix>corp/hr/2026/</Prefix></CommonPrefixes>
+                </ListBucketResult>",
+            )
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "corp/hr"
+        }));
+
+        // Page 1
+        let p1 = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 2,
+                },
+                || false,
+            )
+            .expect("page 1");
+        assert!(p1.truncated);
+        assert!(p1.next_cursor.is_some());
+        assert_eq!(p1.entries.len(), 1);
+        assert_eq!(p1.entries[0].kind, ConnectorChildKind::Prefix);
+        assert_eq!(
+            p1.entries[0].has_children_hint,
+            ConnectorHasChildrenHint::True
+        );
+        assert_eq!(p1.entries[0].opaque_key, "corp/hr/2026/");
+        assert_eq!(p1.entries[0].display_name, "2026");
+
+        // Page 2 via cursor
+        let p2 = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: p1.next_cursor.as_deref(),
+                    page_size: 2,
+                },
+                || false,
+            )
+            .expect("page 2");
+        assert!(!p2.truncated);
+        assert!(p2.next_cursor.is_none());
+        assert_eq!(p2.entries.len(), 1);
+        assert_eq!(p2.entries[0].kind, ConnectorChildKind::File);
+        assert_eq!(p2.entries[0].opaque_key, "corp/hr/readme.txt");
+        assert_eq!(p2.entries[0].display_name, "readme.txt");
+        assert_eq!(p2.entries[0].size_bytes, Some(15));
+
+        // Cursor bound to different parent_key or prefix_filter -> CURSOR_INVALID
+        assert_eq!(
+            plugin
+                .list_children_with_cancel(
+                    &ConnectorListRequest {
+                        parent_key: Some("corp/hr/2026/"),
+                        prefix_filter: None,
+                        cursor: p1.next_cursor.as_deref(),
+                        page_size: 2,
+                    },
+                    || false,
+                )
+                .expect_err("wrong parent_key cursor")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+        assert_eq!(
+            plugin
+                .list_children_with_cancel(
+                    &ConnectorListRequest {
+                        parent_key: None,
+                        prefix_filter: Some("rep"),
+                        cursor: p1.next_cursor.as_deref(),
+                        page_size: 2,
+                    },
+                    || false,
+                )
+                .expect_err("wrong prefix_filter cursor")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+
+        // prefix_filter
+        let filtered = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: Some("rep"),
+                    cursor: None,
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect("prefix_filter");
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].opaque_key, "corp/hr/report.csv");
+
+        // page_size > 1000 -> INVALID_ARGUMENT
+        assert_eq!(
+            plugin
+                .list_children_with_cancel(
+                    &ConnectorListRequest {
+                        parent_key: None,
+                        prefix_filter: None,
+                        cursor: None,
+                        page_size: 1001,
+                    },
+                    || false,
+                )
+                .expect_err("page_size > 1000")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+
+        // Cancellation
+        assert_eq!(
+            plugin
+                .list_children_with_cancel(
+                    &ConnectorListRequest {
+                        parent_key: None,
+                        prefix_filter: None,
+                        cursor: None,
+                        page_size: 10,
+                    },
+                    || true,
+                )
+                .expect_err("cancelled")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_CANCELLED
+        );
+
+        assert_eq!(recorded.lock().expect("lock").len(), 3);
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn mock_s3_rejects_traversal_and_escape_before_network() {
+        let srv_rt = PluginTokioRuntime::new("s3-mock-sec", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_s3(&srv_rt, |_req| {
+            MockResp::text(500, "network must not be called")
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "corp/hr"
+        }));
+
+        for bad in [
+            "../finance",
+            "%2e%2e/x",
+            "corp/hr2",
+            "corp/hr2/secret.txt",
+            "https://evil.host/x",
+            "s3://other-bucket/x",
+            r"corp\hr",
+        ] {
+            assert_eq!(
+                plugin
+                    .list_children_with_cancel(
+                        &ConnectorListRequest {
+                            parent_key: Some(bad),
+                            prefix_filter: None,
+                            cursor: None,
+                            page_size: 10,
+                        },
+                        || false,
+                    )
+                    .expect_err(&format!("must reject list_children({bad:?})"))
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+            );
+            let mut sink = VecSink::default();
+            assert_eq!(
+                plugin
+                    .discover_objects_with_roots_sink(0, None, None, &[bad.to_owned()], &mut sink)
+                    .expect_err(&format!("must reject selected_roots({bad:?})"))
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+            );
+        }
+
+        assert!(
+            recorded.lock().expect("lock").is_empty(),
+            "0 HTTP requests must be made for invalid keys"
+        );
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn mock_s3_discover_v2_selected_roots_subsumes_and_enforces_segment_boundary() {
+        let srv_rt = PluginTokioRuntime::new("s3-mock-roots", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_s3(&srv_rt, |req| {
+            if req.target.contains("prefix=corp%2Fhr%2F") {
+                return MockResp::text(
+                    200,
+                    r"<ListBucketResult>
+                      <IsTruncated>false</IsTruncated>
+                      <Contents><Key>corp/hr/a.txt</Key><Size>5</Size></Contents>
+                      <Contents><Key>corp/hr/2026/b.txt</Key><Size>6</Size></Contents>
+                    </ListBucketResult>",
+                );
+            }
+            if req.target.contains("prefix=corp%2Flegal") {
+                // Server returns a sibling prefix key "corp/legal2/secret.txt" because S3 prefix
+                // matching is byte-prefix, not segment-boundary! Connector MUST filter it out.
+                return MockResp::text(
+                    200,
+                    r"<ListBucketResult>
+                      <IsTruncated>false</IsTruncated>
+                      <Contents><Key>corp/legal/doc.txt</Key><Size>7</Size></Contents>
+                      <Contents><Key>corp/legal2/secret.txt</Key><Size>8</Size></Contents>
+                    </ListBucketResult>",
+                );
+            }
+            MockResp::text(
+                200,
+                "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            )
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "corp"
+        }));
+
+        let mut sink = VecSink::default();
+        let roots = vec![
+            String::from("corp/hr/"),
+            String::from("corp/hr/2026/"),
+            String::from("corp/legal"),
+        ];
+        plugin
+            .discover_objects_with_roots_sink(0, None, None, &roots, &mut sink)
+            .expect("discover selected_roots");
+
+        let mut keys: Vec<String> = sink.items.into_iter().map(|i| i.opaque_key).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["corp/hr/2026/b.txt", "corp/hr/a.txt", "corp/legal/doc.txt"]
+        );
+
+        let reqs = recorded.lock().expect("lock");
+        // Only 2 HTTP requests: "corp/hr/" (subsuming "corp/hr/2026/") and "corp/legal".
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs.iter()
+                .any(|r| r.target.contains("prefix=corp%2Fhr%2F"))
+        );
+        assert!(
+            reqs.iter()
+                .any(|r| r.target.contains("prefix=corp%2Flegal"))
+        );
+        assert!(!reqs.iter().any(|r| r.target.contains("2026")));
+        drop(reqs);
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn mock_s3_list_children_skips_placeholder_only_page_out_of_prefix_and_guards_token_loop() {
+        let srv_rt = PluginTokioRuntime::new("s3-mock-lc2", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_s3(&srv_rt, |req| {
+            if req.target.contains("continuation-token=tok-loop") {
+                // Loops back to the same input cursor token on an empty placeholder page.
+                return MockResp::text(
+                    200,
+                    r"<ListBucketResult>
+                      <IsTruncated>true</IsTruncated>
+                      <NextContinuationToken>tok-loop</NextContinuationToken>
+                      <Contents><Key>corp/hr/</Key><Size>0</Size></Contents>
+                    </ListBucketResult>",
+                );
+            }
+            if req.target.contains("continuation-token=tok-after-empty") {
+                return MockResp::text(
+                    200,
+                    r"<ListBucketResult>
+                      <IsTruncated>false</IsTruncated>
+                      <Contents><Key>corp/hr2/leak.txt</Key><Size>9</Size></Contents>
+                      <Contents><Key>corp/hr/nested/deep.txt</Key><Size>8</Size></Contents>
+                      <CommonPrefixes><Prefix>corp/hr2/sub/</Prefix></CommonPrefixes>
+                      <CommonPrefixes><Prefix>corp/hr/nested/sub/</Prefix></CommonPrefixes>
+                      <Contents><Key>corp/hr/valid.txt</Key><Size>11</Size></Contents>
+                    </ListBucketResult>",
+                );
+            }
+            // Page 1 contains ONLY a 0-byte placeholder and is truncated -> must auto-advance!
+            MockResp::text(
+                200,
+                r"<ListBucketResult>
+                  <IsTruncated>true</IsTruncated>
+                  <NextContinuationToken>tok-after-empty</NextContinuationToken>
+                  <Contents><Key>corp/hr/</Key><Size>0</Size></Contents>
+                </ListBucketResult>",
+            )
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "corp/hr/"
+        }));
+
+        let page = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect("auto-advance past placeholder-only page");
+        assert!(!page.truncated);
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].opaque_key, "corp/hr/valid.txt");
+        assert_eq!(page.entries[0].display_name, "valid.txt");
+        assert_eq!(recorded.lock().expect("lock").len(), 2);
+
+        // Initial cursor token pre-inserted into seen_tokens -> detects loop in 1 request!
+        let loop_cursor = encode_list_cursor(
+            None,
+            None,
+            &S3ListCursorState {
+                continuation_token: String::from("tok-loop"),
+            },
+        )
+        .expect("cursor");
+        let before = recorded.lock().expect("lock").len();
+        let err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: Some(&loop_cursor),
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("duplicate continuation token loop");
+        assert_eq!(err.status(), ads_plugin_sdk::error::ADS_ERR_IO);
+        assert_eq!(recorded.lock().expect("lock").len() - before, 1);
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn mock_s3_discover_v2_single_file_root_and_trailing_slash_config_prefix() {
+        let srv_rt = PluginTokioRuntime::new("s3-mock-file", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, _) = spawn_mock_s3(&srv_rt, |req| {
+            if req.target.contains("prefix=corp%2Fhr%2Fonly.txt") {
+                return MockResp::text(
+                    200,
+                    r"<ListBucketResult>
+                      <IsTruncated>false</IsTruncated>
+                      <Contents><Key>corp/hr/only.txt</Key><Size>12</Size></Contents>
+                      <Contents><Key>corp/hr/only.txt.bak</Key><Size>12</Size></Contents>
+                    </ListBucketResult>",
+                );
+            }
+            if req.target.contains("prefix=corp%2Fhr") {
+                return MockResp::text(
+                    200,
+                    r"<ListBucketResult>
+                      <IsTruncated>false</IsTruncated>
+                      <Contents><Key>corp/hr</Key><Size>4</Size></Contents>
+                      <Contents><Key>corp/hr/inside.txt</Key><Size>5</Size></Contents>
+                    </ListBucketResult>",
+                );
+            }
+            MockResp::text(
+                200,
+                "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            )
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "corp/hr/"
+        }));
+
+        // 1. Selecting a single file emits only that file, not sibling `only.txt.bak`.
+        let mut sink_file = VecSink::default();
+        plugin
+            .discover_objects_with_roots_sink(
+                0,
+                None,
+                None,
+                &[String::from("corp/hr/only.txt")],
+                &mut sink_file,
+            )
+            .expect("single file root");
+        let file_keys: Vec<String> = sink_file.items.into_iter().map(|i| i.opaque_key).collect();
+        assert_eq!(file_keys, vec!["corp/hr/only.txt"]);
+
+        // 2. When config.prefix = "corp/hr/" (with trailing `/`), literal key "corp/hr" is excluded.
+        let mut sink_dir = VecSink::default();
+        plugin
+            .discover_objects_with_roots_sink(
+                0,
+                None,
+                None,
+                &[String::from("corp/hr")],
+                &mut sink_dir,
+            )
+            .expect("dir root");
+        let dir_keys: Vec<String> = sink_dir.items.into_iter().map(|i| i.opaque_key).collect();
+        assert_eq!(dir_keys, vec!["corp/hr/inside.txt"]);
+
+        // 3. When config.prefix has a leading '/' (e.g. "/corp/hr/"), objects under corp/hr/ are still emitted
+        //    while literal key "corp/hr" is excluded.
+        let leading_slash_plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "/corp/hr/"
+        }));
+        let mut sink_lead = VecSink::default();
+        leading_slash_plugin
+            .discover_objects_with_roots_sink(
+                0,
+                None,
+                None,
+                &[String::from("corp/hr")],
+                &mut sink_lead,
+            )
+            .expect("leading slash prefix root");
+        let lead_keys: Vec<String> = sink_lead.items.into_iter().map(|i| i.opaque_key).collect();
+        assert_eq!(lead_keys, vec!["corp/hr/inside.txt"]);
+
+        // 4. Empty selected_roots with leading '/' prefix also sends normalized query prefix.
+        let mut sink_empty = VecSink::default();
+        leading_slash_plugin
+            .discover_objects_with_roots_sink(0, None, None, &[], &mut sink_empty)
+            .expect("empty selected_roots with leading slash prefix");
+        let empty_keys: Vec<String> = sink_empty.items.into_iter().map(|i| i.opaque_key).collect();
+        assert_eq!(empty_keys, vec!["corp/hr/inside.txt"]);
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn direct_access_enforces_prefix_traversal_and_backup_ext() {
+        let srv_rt = PluginTokioRuntime::new("s3-mock-da", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, _) = spawn_mock_s3(&srv_rt, |req| {
+            if req.method == "GET" && req.target.ends_with("/corp/hr/inside.txt") {
+                return MockResp::text(200, "ok").with_header("ETag", "\"e-ok\"");
+            }
+            MockResp::text(404, "<Error><Code>NoSuchKey</Code></Error>")
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "/corp/hr/"
+        }));
+
+        // Valid key inside prefix succeeds
+        let handle = plugin
+            .open_object("corp/hr/inside.txt", ConnectorOpenMode::Read)
+            .expect("open inside prefix should succeed");
+        assert_eq!(
+            plugin
+                .get_object_meta(&handle)
+                .expect("meta")
+                .etag_or_inode
+                .as_deref(),
+            Some("\"e-ok\"")
+        );
+
+        // Out-of-prefix and bare trailing-slash prefix keys -> PERMISSION_DENIED
+        for denied in ["corp/hr2/secret.txt", "corp/hr"] {
+            assert_eq!(
+                plugin
+                    .open_object(denied, ConnectorOpenMode::Read)
+                    .expect_err(&format!("open {denied} must be rejected"))
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+            );
+        }
+
+        // '..' traversal -> INVALID_ARGUMENT
+        assert_eq!(
+            plugin
+                .open_object("corp/hr/../secret.txt", ConnectorOpenMode::Read)
+                .expect_err("open traversal must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+
+        let payload = b"blocked";
+        let req_out = ConnectorWriteRequest {
+            opaque_key: "corp/hr2/secret.txt",
+            total_bytes: payload.len() as u64,
+            expected_size_bytes: None,
+            expected_mtime_ns: None,
+            expected_etag: None,
+            content_sha256: None,
+            content_type: None,
+            create_backup_copy: false,
+            backup_ext: None,
+        };
+        let mut bbuf = [std::mem::MaybeUninit::uninit(); 64];
+        let mut bslice = MutableSlice::new(&mut bbuf);
+        assert_eq!(
+            plugin
+                .write_object_with_reader(&req_out, &mut mk_reader(payload), &mut bslice)
+                .expect_err("write outside prefix must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        // backup_ext containing '..' traversal -> INVALID_ARGUMENT
+        let req_bad_bak = ConnectorWriteRequest {
+            opaque_key: "corp/hr/inside.txt",
+            create_backup_copy: true,
+            backup_ext: Some("/../../evil.bak"),
+            ..req_out
+        };
+        assert_eq!(
+            plugin
+                .write_object_with_reader(&req_bad_bak, &mut mk_reader(payload), &mut bslice)
+                .expect_err("backup_ext traversal must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn exported_abi_flags_advertise_v1_5() {
+        assert_eq!(PLUGIN_ABI_FLAGS, ADS_ABI_MINOR_V1_5);
+        let entry: unsafe extern "C" fn(
+            *const ads_plugin_sdk::AdsHostApiV1,
+            *mut ads_plugin_sdk::AdsPluginDescriptorV1,
+        ) -> i32 = ads_plugin_entry_v1;
+        assert_ne!(entry as usize, 0);
+    }
+
+    #[test]
+    fn mock_s3_list_children_handles_slash_prefix_filter_nonempty_token_loop_and_max_keys_overflow()
+    {
+        let srv_rt = PluginTokioRuntime::new("s3-mock-edge", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_s3(&srv_rt, |req| {
+            if req
+                .target
+                .contains("continuation-token=tok-repeat-nonempty")
+            {
+                return MockResp::text(
+                    200,
+                    r"<ListBucketResult>
+                      <IsTruncated>true</IsTruncated>
+                      <NextContinuationToken>tok-repeat-nonempty</NextContinuationToken>
+                      <Contents><Key>corp/hr/a.txt</Key><Size>5</Size></Contents>
+                    </ListBucketResult>",
+                );
+            }
+            // Server ignores max-keys=1 and returns 2 entries
+            MockResp::text(
+                200,
+                r"<ListBucketResult>
+                  <IsTruncated>true</IsTruncated>
+                  <NextContinuationToken>tok-next</NextContinuationToken>
+                  <Contents><Key>corp/hr/a.txt</Key><Size>5</Size></Contents>
+                  <Contents><Key>corp/hr/b.txt</Key><Size>6</Size></Contents>
+                </ListBucketResult>",
+            )
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "corp/hr/"
+        }));
+
+        // 1. prefix_filter containing '/' returns empty page immediately with 0 HTTP requests
+        let empty = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: Some("sub/file"),
+                    cursor: None,
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect("prefix_filter with slash returns empty page");
+        assert_eq!(empty.entries.len(), 0);
+        assert!(empty.next_cursor.is_none());
+        assert!(!empty.truncated);
+        assert!(
+            recorded.lock().expect("lock").is_empty(),
+            "prefix_filter containing '/' must not issue any HTTP requests"
+        );
+
+        // Still validates invalid cursor before returning empty page for slash prefix_filter
+        assert_eq!(
+            plugin
+                .list_children_with_cancel(
+                    &ConnectorListRequest {
+                        parent_key: None,
+                        prefix_filter: Some("sub/file"),
+                        cursor: Some("corrupted-cursor"),
+                        page_size: 10,
+                    },
+                    || false,
+                )
+                .expect_err("invalid cursor must still fail")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+        assert!(recorded.lock().expect("lock").is_empty());
+
+        // 2. Non-empty truncated page returning duplicate NextContinuationToken -> ADS_ERR_IO
+        let repeat_cursor = encode_list_cursor(
+            None,
+            None,
+            &S3ListCursorState {
+                continuation_token: String::from("tok-repeat-nonempty"),
+            },
+        )
+        .expect("cursor");
+        let loop_err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: Some(&repeat_cursor),
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("non-empty duplicate token must fail");
+        assert_eq!(loop_err.status(), ads_plugin_sdk::error::ADS_ERR_IO);
+
+        // 3. Server ignores max-keys=1 and returns 2 entries -> ADS_ERR_IO
+        let overflow_err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 1,
+                },
+                || false,
+            )
+            .expect_err("max-keys overflow must fail");
+        assert_eq!(overflow_err.status(), ads_plugin_sdk::error::ADS_ERR_IO);
 
         drop(srv_rt);
     }

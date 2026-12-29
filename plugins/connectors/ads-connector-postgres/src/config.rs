@@ -1,8 +1,10 @@
 //! Configuration, validation, URI formatting/parsing, and error sanitization for PostgreSQL.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
+use ads_connector_common::hierarchy::{validate_json_object_key, validate_selected_roots};
 use ads_connector_common::tls::TlsConfig;
 use ads_connector_common::uri::{format_table_uri, parse_table_uri, sanitize_connection_string};
 use ads_plugin_sdk::{SdkError, SdkResult};
@@ -46,8 +48,31 @@ pub enum TlsMode {
     Require,
 }
 
+/// Unique identifier for a PostgreSQL/Redshift schema node in Connector ABI v1.5.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PgSchemaKey {
+    /// Schema name.
+    pub schema: String,
+}
+
+impl PgSchemaKey {
+    /// Encodes the schema key into a canonical opaque JSON string (`{"schema":"<name>"}`).
+    pub fn to_opaque_key(&self) -> SdkResult<String> {
+        if self.schema.is_empty() {
+            return Err(SdkError::invalid_argument(
+                "schema key must have a non-empty schema",
+            ));
+        }
+        serde_json::to_string(self).map_err(|err| {
+            SdkError::invalid_argument(format!("failed to encode schema key: {err}"))
+        })
+    }
+}
+
 /// Unique identifier for a discovered PostgreSQL/Redshift table or view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PgTableKey {
     /// Schema name.
     pub schema: String,
@@ -64,7 +89,13 @@ impl PgTableKey {
 
     /// Decodes an opaque JSON key back into a [`PgTableKey`].
     pub fn from_opaque_key(raw: &str) -> SdkResult<Self> {
-        let key: Self = serde_json::from_str(raw).map_err(|err| {
+        let map = validate_json_object_key(raw, "opaque_key")?;
+        if map.values().any(serde_json::Value::is_null) {
+            return Err(SdkError::invalid_argument(
+                "opaque_key must not contain null values",
+            ));
+        }
+        let key: Self = serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
             SdkError::invalid_argument(format!("invalid opaque table key: {err}"))
         })?;
         if key.schema.is_empty() || key.table.is_empty() {
@@ -73,6 +104,51 @@ impl PgTableKey {
             ));
         }
         Ok(key)
+    }
+}
+
+/// Returns `true` if `schema` is a built-in PostgreSQL system schema.
+#[must_use]
+pub fn is_pg_system_schema(schema: &str) -> bool {
+    let lower = schema.to_ascii_lowercase();
+    lower == "pg_catalog" || lower == "information_schema" || lower.starts_with("pg_toast")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPgHierarchyKey {
+    #[serde(default)]
+    database: Option<String>,
+    schema: String,
+    #[serde(default)]
+    table: Option<String>,
+}
+
+/// Subsumed and deduplicated `selected_roots` filter for PostgreSQL/Redshift discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgRootSelection {
+    /// Whole schemas selected for discovery.
+    pub schemas: BTreeSet<String>,
+    /// Specific `(schema, table)` pairs not already subsumed by `schemas`.
+    pub tables: BTreeSet<(String, String)>,
+}
+
+impl PgRootSelection {
+    /// Returns the sorted list of distinct schemas needed from the system catalog.
+    #[must_use]
+    pub fn target_schemas(&self) -> Vec<String> {
+        let mut all = self.schemas.clone();
+        for (schema, _) in &self.tables {
+            all.insert(schema.clone());
+        }
+        all.into_iter().collect()
+    }
+
+    /// Returns `true` if `(schema, table)` is included in the selected roots.
+    #[must_use]
+    pub fn matches(&self, schema: &str, table: &str) -> bool {
+        self.schemas.contains(schema)
+            || self.tables.contains(&(schema.to_owned(), table.to_owned()))
     }
 }
 
@@ -276,7 +352,96 @@ impl PgConfig {
             "/<database>/<schema>/<table>",
             Some(&self.database),
         )?;
+        self.validate_schema_allowed(&schema, "uri")?;
         Ok(PgTableKey { schema, table })
+    }
+
+    /// Validates that `schema` is non-empty, non-system, and allowed by `self.schemas`.
+    pub fn validate_schema_allowed(&self, schema: &str, field_name: &str) -> SdkResult<()> {
+        if schema.is_empty() {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} schema must not be empty"
+            )));
+        }
+        if is_pg_system_schema(schema) {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} must not reference system schema '{schema}'"
+            )));
+        }
+        if !self.schemas.is_empty() && !self.schemas.iter().any(|s| s == schema) {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} schema '{schema}' is outside configured schemas"
+            )));
+        }
+        Ok(())
+    }
+
+    fn parse_hierarchy_key(
+        &self,
+        raw: &str,
+        field_name: &str,
+    ) -> SdkResult<(String, Option<String>)> {
+        let map = validate_json_object_key(raw, field_name)?;
+        if map.values().any(serde_json::Value::is_null) {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} must not contain null values"
+            )));
+        }
+        let parsed: RawPgHierarchyKey = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(|err| {
+                SdkError::invalid_argument(format!("invalid postgres {field_name}: {err}"))
+            })?;
+        if let Some(ref db) = parsed.database
+            && db != &self.database
+        {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} database '{db}' does not match configured database '{}'",
+                self.database
+            )));
+        }
+        self.validate_schema_allowed(&parsed.schema, field_name)?;
+        if let Some(ref table) = parsed.table
+            && table.is_empty()
+        {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} table must not be empty"
+            )));
+        }
+        Ok((parsed.schema, parsed.table))
+    }
+
+    /// Parses and validates a `list_children` `parent_key` (`None` = root schemas, `Some` = schema key).
+    pub fn parse_parent_key(&self, parent_key: Option<&str>) -> SdkResult<Option<String>> {
+        let Some(pk) = parent_key else {
+            return Ok(None);
+        };
+        let (schema, table) = self.parse_hierarchy_key(pk, "parent_key")?;
+        if table.is_some() {
+            return Err(SdkError::invalid_argument(
+                "postgres parent_key must reference a schema, not a table",
+            ));
+        }
+        Ok(Some(schema))
+    }
+
+    /// Validates, deduplicates, and subsumes `selected_roots` for `discover_v2`.
+    pub fn parse_selected_roots(&self, roots: &[String]) -> SdkResult<PgRootSelection> {
+        let _ = validate_selected_roots(roots)?;
+        let mut schemas = BTreeSet::new();
+        let mut tables = BTreeSet::new();
+        for root in roots {
+            let (schema, table) = self.parse_hierarchy_key(root, "selected_roots")?;
+            match table {
+                Some(t) => {
+                    tables.insert((schema, t));
+                }
+                None => {
+                    schemas.insert(schema);
+                }
+            }
+        }
+        tables.retain(|(schema, _)| !schemas.contains(schema));
+        Ok(PgRootSelection { schemas, tables })
     }
 
     /// Redacts secrets and connection-string passwords from an error message.
@@ -399,6 +564,32 @@ mod tests {
                 schema: String::from("my schema"),
                 table: String::from("tbl#1?x/y"),
             }
+        );
+
+        // System schemas and schemas outside configured `schemas` allow-list are rejected.
+        for sys in ["pg_catalog", "information_schema", "pg_toast_123"] {
+            assert_eq!(
+                cfg.parse_table_uri(&format!("postgres://db.example.com:5432/app/{sys}/t"))
+                    .expect_err("system schema URI must be rejected")
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+            );
+        }
+        let scoped_cfg = PgConfig::from_json(
+            br#"{"host":"db.example.com","port":5432,"database":"app","username":"ro","schemas":["hr"]}"#,
+        )
+        .expect("scoped cfg");
+        assert!(
+            scoped_cfg
+                .parse_table_uri("postgres://db.example.com:5432/app/hr/employees")
+                .is_ok()
+        );
+        assert_eq!(
+            scoped_cfg
+                .parse_table_uri("postgres://db.example.com:5432/app/finance/payroll")
+                .expect_err("schema outside allow-list must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
         );
     }
 }

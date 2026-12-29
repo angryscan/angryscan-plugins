@@ -10,7 +10,8 @@ use url::Url;
 
 use crate::config::ClickHouseConfig;
 use crate::sql_gen::{
-    ChKeyKind, build_describe_columns_query, build_discover_tables_query, parse_json_compact_row,
+    ChKeyKind, build_describe_columns_query, build_discover_tables_query,
+    build_list_databases_query, parse_json_compact_row,
 };
 
 /// Maximum response body size for non-streaming queries (`ping`, `discover`, `describe`, `reveal`, keyset).
@@ -267,12 +268,38 @@ impl ClickHouseClient {
         Ok(body.trim().to_owned())
     }
 
+    /// Lists non-system databases from `system.databases` with `readonly=1`.
+    pub async fn list_databases<C: Fn() -> bool>(
+        &self,
+        check_cancelled: C,
+    ) -> SdkResult<Vec<String>> {
+        let sql = build_list_databases_query(&self.config.databases)?;
+        let rows = self.query_compact_rows(&sql, 1, check_cancelled).await?;
+        let mut databases = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(name) = row[0].clone() {
+                databases.push(name);
+            }
+        }
+        Ok(databases)
+    }
+
     /// Discovers non-system tables with `readonly=1`.
     pub async fn discover_tables<C: Fn() -> bool>(
         &self,
         check_cancelled: C,
     ) -> SdkResult<Vec<DiscoveredTable>> {
-        let sql = build_discover_tables_query(&self.config.databases)?;
+        self.discover_tables_for_databases(&self.config.databases, check_cancelled)
+            .await
+    }
+
+    /// Discovers non-system tables restricted to `databases` (or all non-system DBs if empty).
+    pub async fn discover_tables_for_databases<C: Fn() -> bool>(
+        &self,
+        databases: &[String],
+        check_cancelled: C,
+    ) -> SdkResult<Vec<DiscoveredTable>> {
+        let sql = build_discover_tables_query(databases)?;
         let rows = self.query_compact_rows(&sql, 3, check_cancelled).await?;
         let mut tables = Vec::with_capacity(rows.len());
         for row in rows {

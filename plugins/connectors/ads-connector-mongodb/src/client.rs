@@ -10,9 +10,7 @@ use mongodb::error::ErrorKind;
 use mongodb::options::{ClientOptions, Tls, TlsOptions};
 use tempfile::NamedTempFile;
 
-use crate::config::MongoConfig;
-
-const SYSTEM_DATABASES: &[&str] = &["admin", "local", "config"];
+use crate::config::{MongoConfig, is_system_collection, is_system_database};
 
 /// Builds [`ClientOptions`] from [`MongoConfig`], preserving any URI-specified TLS options.
 pub async fn build_client_options(
@@ -103,43 +101,79 @@ pub async fn ping_server(client: &Client, config: &MongoConfig) -> SdkResult<Str
     Ok(format!("connected (MongoDB, ok={ok_val})"))
 }
 
+/// Lists non-system `MongoDB` database names via `list_database_names()`.
+pub async fn list_databases(client: &Client, config: &MongoConfig) -> SdkResult<Vec<String>> {
+    let listed = tokio::time::timeout(config.query_timeout, client.list_database_names())
+        .await
+        .map_err(|_| SdkError::io("MongoDB list_database_names timed out"))?
+        .map_err(|err| map_mongo_error(config, "failed to list MongoDB databases", &err))?;
+    let mut dbs: Vec<String> = listed
+        .into_iter()
+        .filter(|db| !is_system_database(db))
+        .collect();
+    dbs.sort();
+    dbs.dedup();
+    Ok(dbs)
+}
+
+/// Lists non-system collection names within a single `MongoDB` database via `list_collection_names()`.
+pub async fn list_collections_in_database(
+    client: &Client,
+    config: &MongoConfig,
+    database: &str,
+) -> SdkResult<Vec<String>> {
+    let collections = tokio::time::timeout(
+        config.query_timeout,
+        client.database(database).list_collection_names(),
+    )
+    .await
+    .map_err(|_| SdkError::io("MongoDB list_collection_names timed out"))?
+    .map_err(|err| map_mongo_error(config, "failed to list MongoDB collections", &err))?;
+    let mut out: Vec<String> = collections
+        .into_iter()
+        .filter(|coll| !is_system_collection(coll))
+        .collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Discovers non-system `(database, collection)` pairs only for the specified `databases`.
+pub async fn discover_collections_for_databases(
+    client: &Client,
+    config: &MongoConfig,
+    databases: &[String],
+) -> SdkResult<Vec<(String, String)>> {
+    let mut unique_dbs: Vec<&str> = databases
+        .iter()
+        .map(String::as_str)
+        .filter(|db| !is_system_database(db))
+        .collect();
+    unique_dbs.sort_unstable();
+    unique_dbs.dedup();
+    let mut discovered = Vec::new();
+    for db_name in unique_dbs {
+        let collections = list_collections_in_database(client, config, db_name).await?;
+        for coll in collections {
+            discovered.push((db_name.to_owned(), coll));
+        }
+    }
+    discovered.sort();
+    discovered.dedup();
+    Ok(discovered)
+}
+
 /// Discovers non-system `(database, collection)` pairs.
 pub async fn discover_collections(
     client: &Client,
     config: &MongoConfig,
 ) -> SdkResult<Vec<(String, String)>> {
-    let db_names = if config.databases.is_empty() {
-        let listed = tokio::time::timeout(config.query_timeout, client.list_database_names())
-            .await
-            .map_err(|_| SdkError::io("MongoDB list_database_names timed out"))?
-            .map_err(|err| map_mongo_error(config, "failed to list MongoDB databases", &err))?;
-        listed
-            .into_iter()
-            .filter(|db| !SYSTEM_DATABASES.contains(&db.as_str()))
-            .collect()
+    if config.databases.is_empty() {
+        let db_names = list_databases(client, config).await?;
+        discover_collections_for_databases(client, config, &db_names).await
     } else {
-        config.databases.clone()
-    };
-
-    let mut discovered = Vec::new();
-    for db_name in db_names {
-        let collections = tokio::time::timeout(
-            config.query_timeout,
-            client.database(&db_name).list_collection_names(),
-        )
-        .await
-        .map_err(|_| SdkError::io("MongoDB list_collection_names timed out"))?
-        .map_err(|err| map_mongo_error(config, "failed to list MongoDB collections", &err))?;
-
-        for coll in collections {
-            if coll.starts_with("system.") {
-                continue;
-            }
-            discovered.push((db_name.clone(), coll));
-        }
+        discover_collections_for_databases(client, config, &config.databases).await
     }
-    discovered.sort();
-    Ok(discovered)
 }
 
 /// Fetches a keyset batch of documents ordered by `_id ASC` with `_id > last_id` and `limit`.

@@ -1,14 +1,21 @@
-//! Read-only Microsoft SQL Server tabular connector plugin (`ADS_ABI_V1` v1.4).
+//! Read-only Microsoft SQL Server tabular connector plugin (`ADS_ABI_V1` v1.5).
 
 pub mod client;
 pub mod config;
 pub mod sql_gen;
 
+#[cfg(test)]
+mod hierarchy_tests;
+
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
 use ads_connector_common::fast_scan::{FastScanLimiter, build_record_row, effective_batch_limit};
 use ads_connector_common::filter::{PathGlobFilter, compile_glob_filter};
+use ads_connector_common::hierarchy::{
+    paginate_entries_with_cancel, validate_keyset_cursor, validate_list_request,
+};
 use ads_connector_common::row_locator::{TypedKeyValue, encode_row_locator, parse_reveal_segments};
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
 use ads_plugin::native_abi::ADS_READ_PLAN_FAST_SCAN;
@@ -19,18 +26,23 @@ use ads_plugin_sdk::traits::{
     NativePlugin, OwnedRecordRow,
 };
 use ads_plugin_sdk::{
-    ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
-    ADS_CONNECTOR_CAP_RECORD_STREAM, ADS_CONNECTOR_CAP_TEST_CONNECTION, ConnectorCallCancel,
-    ConnectorCancelToken, HostContext, SdkError, SdkResult,
+    ADS_ABI_MINOR_V1_5, ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+    ADS_CONNECTOR_CAP_LIST_CHILDREN, ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RECORD_STREAM,
+    ADS_CONNECTOR_CAP_TEST_CONNECTION, ConnectorCallCancel, ConnectorCancelToken,
+    ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint, ConnectorListPage,
+    ConnectorListRequest, HostContext, SdkError, SdkResult,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{
-    MssqlClient, TableMetadata, connect_read_only, discover_tables, fetch_pk_batch,
-    fetch_reveal_value, fetch_server_version, inspect_table, spawn_streaming_reader,
+    DiscoveredTable, MssqlClient, TableMetadata, connect_read_only, discover_tables_in_schemas,
+    fetch_pk_batch, fetch_reveal_value, fetch_server_version, inspect_table, list_schemas,
+    list_tables_in_schema, spawn_streaming_reader,
 };
-use crate::config::{MssqlConfig, MssqlTableKey};
+use crate::config::{
+    MssqlConfig, MssqlRootSelection, MssqlSchemaKey, MssqlTableKey, is_mssql_system_schema,
+};
 use crate::sql_gen::{
     MSSQL_CURSOR_VERSION, MssqlCursor, MssqlPaginationMode, select_pagination_mode,
 };
@@ -101,7 +113,9 @@ impl ConnectorPlugin for MssqlConnector {
             cap_flags: ADS_CONNECTOR_CAP_RECORD_STREAM
                 | ADS_CONNECTOR_CAP_CURSOR_RESUME
                 | ADS_CONNECTOR_CAP_TEST_CONNECTION
-                | ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+                | ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN
+                | ADS_CONNECTOR_CAP_LIST_CHILDREN
+                | ADS_CONNECTOR_CAP_MULTI_ROOT,
             max_concurrent_opens: 4,
             uri_schemes: vec![String::from("mssql"), String::from("sqlserver")],
         }
@@ -126,9 +140,12 @@ impl ConnectorPlugin for MssqlConnector {
     }
 
     fn discover(&self, callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
+        if callbacks.is_cancelled() {
+            return Err(SdkError::cancelled("mssql discovery cancelled"));
+        }
         let filter =
             PathGlobFilter::compile(&self.config.include_tables, &self.config.exclude_tables)?;
-        self.discover_with_filter(&filter, callbacks)
+        self.discover_with_filter(&filter, None, callbacks)
     }
 
     fn discover_v2(
@@ -137,13 +154,17 @@ impl ConnectorPlugin for MssqlConnector {
         ctx: &ConnectorDiscoverContext<'_>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
-        let filter = compile_glob_filter(
-            &self.config.include_tables,
-            &self.config.exclude_tables,
-            ctx.include_globs_json,
-            ctx.exclude_globs_json,
-        )?;
-        self.discover_with_filter(&filter, callbacks)
+        let (filter, selection) = self.prepare_discover_v2(ctx, || callbacks.is_cancelled())?;
+        self.discover_with_filter(&filter, selection.as_ref(), callbacks)
+    }
+
+    fn list_children(
+        &self,
+        _host: &HostContext<'_>,
+        req: &ConnectorListRequest<'_>,
+        cancel: &ConnectorCallCancel<'_>,
+    ) -> SdkResult<ConnectorListPage> {
+        self.list_children_with_cancel(req, || cancel.is_cancelled())
     }
 
     fn open_object(
@@ -242,10 +263,14 @@ impl ConnectorPlugin for MssqlConnector {
         out_buf: &mut MutableSlice<'_>,
     ) -> SdkResult<()> {
         let target = parse_reveal_segments(segments_json, None)?;
+        let schema = target.schema.as_deref().ok_or_else(|| {
+            SdkError::invalid_argument("mssql reveal locator must specify schema")
+        })?;
+        self.config.validate_schema_allowed(schema, "schema")?;
         let cfg = self.config.clone();
         let value = self.runtime.block_on(fetch_reveal_value(
             &cfg,
-            target.schema.as_deref(),
+            Some(schema),
             &target.table,
             &target.column,
             &target.keys,
@@ -438,29 +463,84 @@ impl MssqlConnector {
         Ok(Some(ConnectorRowBatchV2 { rows, cursor: None }))
     }
 
+    fn prepare_discover_v2(
+        &self,
+        ctx: &ConnectorDiscoverContext<'_>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> SdkResult<(PathGlobFilter, Option<MssqlRootSelection>)> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("mssql discovery cancelled"));
+        }
+        let filter = compile_glob_filter(
+            &self.config.include_tables,
+            &self.config.exclude_tables,
+            ctx.include_globs_json,
+            ctx.exclude_globs_json,
+        )?;
+        let selection = if ctx.selected_roots.is_empty() {
+            None
+        } else {
+            Some(self.config.parse_selected_roots(&ctx.selected_roots)?)
+        };
+        Ok((filter, selection))
+    }
+
+    fn list_children_with_cancel(
+        &self,
+        req: &ConnectorListRequest<'_>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> SdkResult<ConnectorListPage> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("mssql list_children cancelled"));
+        }
+        let validated = validate_list_request(req)?;
+        let _ = validate_keyset_cursor(&validated)?;
+        let target_schema = self.config.parse_parent_key(validated.parent_key)?;
+        let filter =
+            PathGlobFilter::compile(&self.config.include_tables, &self.config.exclude_tables)?;
+
+        let cfg = self.config.clone();
+        let entries = match target_schema {
+            None => {
+                let schemas = self
+                    .runtime
+                    .block_on_cancellable(list_schemas(&cfg), &is_cancelled)?;
+                build_schema_child_entries(&self.config, schemas)?
+            }
+            Some(schema) => {
+                let tables = self
+                    .runtime
+                    .block_on_cancellable(list_tables_in_schema(&cfg, &schema), &is_cancelled)?;
+                build_table_child_entries(tables, &filter)?
+            }
+        };
+
+        paginate_entries_with_cancel(entries, req, is_cancelled, false)
+    }
+
     fn discover_with_filter(
         &self,
         filter: &PathGlobFilter,
+        selection: Option<&MssqlRootSelection>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
         let cfg = self.config.clone();
-        let tables = self
-            .runtime
-            .block_on_cancellable(discover_tables(&cfg), || callbacks.is_cancelled())?;
+        let schema_pushdown = match selection {
+            Some(sel) => Some(sel.target_schemas()),
+            None if !self.config.schemas.is_empty() => Some(self.config.schemas.clone()),
+            None => None,
+        };
+        let tables = self.runtime.block_on_cancellable(
+            discover_tables_in_schemas(&cfg, schema_pushdown.as_deref()),
+            || callbacks.is_cancelled(),
+        )?;
 
-        for table in tables {
+        let filtered = filter_discovered_tables(&self.config, tables, filter, selection);
+        for table in filtered {
             if callbacks.is_cancelled() {
                 return Err(SdkError::cancelled("mssql discovery cancelled"));
             }
-            if !self.config.schemas.is_empty()
-                && !self.config.schemas.iter().any(|s| s == &table.schema)
-            {
-                continue;
-            }
             let qualified = format!("{}.{}", table.schema, table.table);
-            if !filter.is_allowed(&qualified) {
-                continue;
-            }
             let uri = self.config.format_table_uri(&table.schema, &table.table);
             let opaque_key = MssqlTableKey {
                 schema: table.schema.clone(),
@@ -494,6 +574,8 @@ impl MssqlConnector {
             ));
         }
         let table_key = MssqlTableKey::from_opaque_key(opaque_key)?;
+        self.config
+            .validate_schema_allowed(&table_key.schema, "opaque_key")?;
         let cfg = self.config.clone();
         let cancel = opts.cancel.clone();
 
@@ -575,12 +657,104 @@ impl MssqlConnector {
     }
 }
 
+/// Builds schema-level [`ConnectorChildEntry`] items for `list_children(parent_key = None)`.
+pub fn build_schema_child_entries(
+    cfg: &MssqlConfig,
+    schemas: Vec<String>,
+) -> SdkResult<Vec<ConnectorChildEntry>> {
+    let mut entries = Vec::with_capacity(schemas.len());
+    for schema in schemas {
+        if schema.is_empty() || is_mssql_system_schema(&schema) {
+            continue;
+        }
+        if !cfg.schemas.is_empty() && !cfg.schemas.iter().any(|s| s == &schema) {
+            continue;
+        }
+        let opaque_key = MssqlSchemaKey {
+            schema: schema.clone(),
+        }
+        .to_opaque_key()?;
+        entries.push(ConnectorChildEntry {
+            kind: ConnectorChildKind::Schema,
+            has_children_hint: ConnectorHasChildrenHint::True,
+            item_count_hint: None,
+            size_bytes: None,
+            opaque_key,
+            display_name: schema,
+        });
+    }
+    Ok(entries)
+}
+
+/// Builds table-level [`ConnectorChildEntry`] items for `list_children(parent_key = Some(schema))`.
+pub fn build_table_child_entries(
+    tables: Vec<DiscoveredTable>,
+    filter: &PathGlobFilter,
+) -> SdkResult<Vec<ConnectorChildEntry>> {
+    let mut entries = Vec::with_capacity(tables.len());
+    for table in tables {
+        let qualified = format!("{}.{}", table.schema, table.table);
+        if !filter.is_allowed(&qualified) {
+            continue;
+        }
+        let opaque_key = MssqlTableKey {
+            schema: table.schema,
+            table: table.table.clone(),
+        }
+        .to_opaque_key()?;
+        entries.push(ConnectorChildEntry {
+            kind: ConnectorChildKind::Table,
+            has_children_hint: ConnectorHasChildrenHint::False,
+            item_count_hint: None,
+            size_bytes: None,
+            opaque_key,
+            display_name: table.table,
+        });
+    }
+    Ok(entries)
+}
+
+/// Filters and deduplicates discovered SQL Server tables against `cfg.schemas`, glob `filter`, and `selection`.
+#[must_use]
+pub fn filter_discovered_tables(
+    cfg: &MssqlConfig,
+    tables: Vec<DiscoveredTable>,
+    filter: &PathGlobFilter,
+    selection: Option<&MssqlRootSelection>,
+) -> Vec<DiscoveredTable> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(tables.len());
+    for table in tables {
+        if is_mssql_system_schema(&table.schema) {
+            continue;
+        }
+        if !cfg.schemas.is_empty() && !cfg.schemas.iter().any(|s| s == &table.schema) {
+            continue;
+        }
+        if let Some(sel) = selection
+            && !sel.matches(&table.schema, &table.table)
+        {
+            continue;
+        }
+        let qualified = format!("{}.{}", table.schema, table.table);
+        if !filter.is_allowed(&qualified) {
+            continue;
+        }
+        if seen.insert((table.schema.clone(), table.table.clone())) {
+            out.push(table);
+        }
+    }
+    out
+}
+
+const PLUGIN_ABI_FLAGS: u32 = ADS_ABI_MINOR_V1_5;
+
 ads_plugin_sdk::export_native_plugin!(
     kind: connector,
     plugin: MssqlConnector,
     id: "ads-connector-mssql",
     version: env!("CARGO_PKG_VERSION"),
-    flags: ADS_ABI_MINOR_V1_4,
+    flags: PLUGIN_ABI_FLAGS,
 );
 
 #[cfg(test)]
@@ -640,10 +814,13 @@ mod tests {
         };
 
         let caps = plugin.capabilities();
+        assert_eq!(PLUGIN_ABI_FLAGS, ADS_ABI_MINOR_V1_5);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_RECORD_STREAM, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_CURSOR_RESUME, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_TEST_CONNECTION, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_LIST_CHILDREN, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_MULTI_ROOT, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_WRITE_BACK, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_BYTE_READ, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_RANDOM_ACCESS, 0);

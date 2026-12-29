@@ -1,4 +1,4 @@
-//! `WebDAV` file/object connector plugin (`ADS_ABI_V1` v1.4).
+//! `WebDAV` file/object connector plugin (`ADS_ABI_V1` v1.5).
 
 pub mod client;
 pub mod config;
@@ -10,6 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ads_connector_common::filter::compile_glob_filter;
+use ads_connector_common::hierarchy::{
+    is_within_path_prefix, paginate_entries_with_cancel, subsume_normalized_path_roots,
+    subsume_scoped_path_roots, validate_keyset_cursor, validate_list_request,
+    validate_scoped_path_key,
+};
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
 use ads_connector_common::uri::{extract_extension, extract_file_name};
 use ads_plugin_sdk::traits::{
@@ -19,9 +24,11 @@ use ads_plugin_sdk::traits::{
     OwnedRecordRow,
 };
 use ads_plugin_sdk::{
-    ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
+    ADS_ABI_MINOR_V1_5, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_LIST_CHILDREN,
+    ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
     ADS_CONNECTOR_CAP_TEST_CONNECTION, ADS_CONNECTOR_CAP_WRITE_BACK, ConnectorCallCancel,
-    ConnectorCancelToken, HostContext, SdkError, SdkResult,
+    ConnectorCancelToken, ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint,
+    ConnectorListPage, ConnectorListRequest, HostContext, SdkError, SdkResult,
 };
 use reqwest::Response;
 use sha2::{Digest, Sha256};
@@ -133,7 +140,9 @@ impl ConnectorPlugin for WebDavConnector {
             cap_flags: ADS_CONNECTOR_CAP_BYTE_READ
                 | ADS_CONNECTOR_CAP_RANDOM_ACCESS
                 | ADS_CONNECTOR_CAP_WRITE_BACK
-                | ADS_CONNECTOR_CAP_TEST_CONNECTION,
+                | ADS_CONNECTOR_CAP_TEST_CONNECTION
+                | ADS_CONNECTOR_CAP_LIST_CHILDREN
+                | ADS_CONNECTOR_CAP_MULTI_ROOT,
             max_concurrent_opens: 8,
             uri_schemes: vec![String::from("webdav"), String::from("webdavs")],
         }
@@ -150,7 +159,7 @@ impl ConnectorPlugin for WebDavConnector {
     }
 
     fn discover(&self, callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
-        self.discover_objects(0, None, None, callbacks)
+        self.discover_objects_with_roots_sink(0, None, None, &[], callbacks)
     }
 
     fn discover_v2(
@@ -159,12 +168,22 @@ impl ConnectorPlugin for WebDavConnector {
         ctx: &ConnectorDiscoverContext<'_>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
-        self.discover_objects(
+        self.discover_objects_with_roots_sink(
             ctx.max_file_size_bytes,
             ctx.include_globs_json,
             ctx.exclude_globs_json,
+            &ctx.selected_roots,
             callbacks,
         )
+    }
+
+    fn list_children(
+        &self,
+        _host: &HostContext<'_>,
+        req: &ConnectorListRequest<'_>,
+        cancel: &ConnectorCallCancel<'_>,
+    ) -> SdkResult<ConnectorListPage> {
+        self.list_children_with_cancel(req, || cancel.is_cancelled())
     }
 
     fn open_object(
@@ -355,11 +374,197 @@ impl WebDavConnector {
         ))
     }
 
+    fn emit_webdav_object<S: DiscoverSink>(
+        &self,
+        rel_path: &str,
+        entry: &crate::xml::PropfindEntry,
+        size: u64,
+        sink: &mut S,
+    ) -> SdkResult<()> {
+        let uri = self.config.format_object_uri(rel_path);
+        let file_name = extract_file_name(rel_path);
+        let extension = file_name.and_then(extract_extension);
+        let mtime_ns = entry
+            .last_modified
+            .as_deref()
+            .and_then(parse_http_or_rfc3339_ns);
+
+        sink.emit_object(&DiscoveredObject {
+            uri: &uri,
+            source_id: rel_path,
+            total_bytes: size,
+            mtime_ns,
+            file_name,
+            extension: extension.as_deref(),
+            mime_hint: entry.content_type.as_deref(),
+            opaque_key: rel_path,
+            etag_or_inode: entry.etag.as_deref(),
+            content_sha256: None,
+        })
+    }
+
+    fn list_children_with_cancel<C: Fn() -> bool>(
+        &self,
+        req: &ConnectorListRequest<'_>,
+        is_cancelled: C,
+    ) -> SdkResult<ConnectorListPage> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("WebDAV list_children cancelled"));
+        }
+        let validated = validate_list_request(req)?;
+        let root_opt =
+            (!self.config.root_path.is_empty()).then_some(self.config.root_path.as_str());
+
+        let dir_rel = match validated.parent_key {
+            Some(pk) => {
+                let norm = validate_scoped_path_key(root_opt, pk, false, "parent_key")?;
+                let collapsed = normalize_relative_path(&norm)?;
+                if !collapsed.is_empty()
+                    && !is_within_path_prefix(&self.config.root_path, &collapsed, false)
+                {
+                    return Err(SdkError::invalid_argument(
+                        "parent_key escapes configured root_path",
+                    ));
+                }
+                if collapsed.is_empty() {
+                    self.config.root_path.clone()
+                } else {
+                    collapsed
+                }
+            }
+            None => self.config.root_path.clone(),
+        };
+
+        // Pre-validate keyset cursor strictly before any WebDAV network call.
+        let _ = validate_keyset_cursor(&validated)?;
+
+        let dir_url = self.config.build_resource_url(&dir_rel, true)?;
+        let client = self.client.clone();
+        let raw_entries = self
+            .runtime
+            .block_on_cancellable(client.propfind(&dir_url, "1", &is_cancelled), &is_cancelled)?;
+
+        let mut children = Vec::with_capacity(raw_entries.len());
+        for entry in raw_entries {
+            if is_cancelled() {
+                return Err(SdkError::cancelled("WebDAV list_children cancelled"));
+            }
+            let Some((_resolved_url, rel_path)) =
+                self.config.resolve_same_origin_href(&dir_url, &entry.href)
+            else {
+                continue;
+            };
+            if rel_path == dir_rel {
+                if validated.parent_key.is_some() && !entry.is_collection {
+                    return Err(SdkError::invalid_argument(
+                        "WebDAV parent_key is not a collection",
+                    ));
+                }
+                continue;
+            }
+            if rel_path.is_empty() {
+                continue;
+            }
+            if !is_within_path_prefix(&dir_rel, &rel_path, false) {
+                continue;
+            }
+            let remainder = if dir_rel.is_empty() {
+                rel_path.as_str()
+            } else {
+                let Some(rest) = rel_path
+                    .strip_prefix(dir_rel.as_str())
+                    .and_then(|r| r.strip_prefix('/'))
+                else {
+                    continue;
+                };
+                rest
+            };
+            // Only include direct children of `dir_rel`.
+            if remainder.is_empty() || remainder.contains('/') {
+                continue;
+            }
+
+            let display_name = extract_file_name(&rel_path).unwrap_or(&rel_path).to_owned();
+            if entry.is_collection {
+                children.push(ConnectorChildEntry {
+                    kind: ConnectorChildKind::Dir,
+                    has_children_hint: ConnectorHasChildrenHint::Unknown,
+                    item_count_hint: None,
+                    size_bytes: None,
+                    opaque_key: rel_path,
+                    display_name,
+                });
+            } else {
+                children.push(ConnectorChildEntry {
+                    kind: ConnectorChildKind::File,
+                    has_children_hint: ConnectorHasChildrenHint::False,
+                    item_count_hint: None,
+                    size_bytes: entry.content_length,
+                    opaque_key: rel_path,
+                    display_name,
+                });
+            }
+        }
+
+        paginate_entries_with_cancel(children, req, is_cancelled, false)
+    }
+
+    fn propfind_root_depth0<C: Fn() -> bool>(
+        &self,
+        root: &str,
+        prefer_dir: bool,
+        is_cancelled: &C,
+    ) -> SdkResult<(url::Url, Vec<crate::xml::PropfindEntry>)> {
+        let primary_url = self.config.build_resource_url(root, prefer_dir)?;
+        let client = self.client.clone();
+        match self.runtime.block_on_cancellable(
+            client.propfind(&primary_url, "0", is_cancelled),
+            is_cancelled,
+        ) {
+            Ok(entries) => Ok((primary_url, entries)),
+            Err(err)
+                if matches!(
+                    err.status(),
+                    ads_plugin_sdk::error::ADS_ERR_NOT_FOUND
+                        | ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+                ) =>
+            {
+                let fallback_url = self.config.build_resource_url(root, !prefer_dir)?;
+                let client = self.client.clone();
+                let entries = self.runtime.block_on_cancellable(
+                    client.propfind(&fallback_url, "0", is_cancelled),
+                    is_cancelled,
+                )?;
+                Ok((fallback_url, entries))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(test)]
     fn discover_objects_with_sink<S: DiscoverSink>(
         &self,
         ctx_max_file_size: u64,
         include_globs_json: Option<&str>,
         exclude_globs_json: Option<&str>,
+        sink: &mut S,
+    ) -> SdkResult<()> {
+        self.discover_objects_with_roots_sink(
+            ctx_max_file_size,
+            include_globs_json,
+            exclude_globs_json,
+            &[],
+            sink,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn discover_objects_with_roots_sink<S: DiscoverSink>(
+        &self,
+        ctx_max_file_size: u64,
+        include_globs_json: Option<&str>,
+        exclude_globs_json: Option<&str>,
+        selected_roots: &[String],
         sink: &mut S,
     ) -> SdkResult<()> {
         let filter = compile_glob_filter(
@@ -373,9 +578,86 @@ impl WebDavConnector {
         let mut visited_dirs: HashSet<String> = HashSet::new();
         let mut seen_files: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-        let start_dir = self.config.root_path.clone();
-        visited_dirs.insert(start_dir.clone());
-        queue.push_back((start_dir, 0));
+
+        if selected_roots.is_empty() {
+            let start_dir = self.config.root_path.clone();
+            visited_dirs.insert(start_dir.clone());
+            queue.push_back((start_dir, 0));
+        } else {
+            let root_opt =
+                (!self.config.root_path.is_empty()).then_some(self.config.root_path.as_str());
+            let subsumed = subsume_scoped_path_roots(root_opt, selected_roots, false)?;
+            let mut trailing_slash_roots: HashSet<String> = HashSet::new();
+            for raw in selected_roots {
+                if raw.ends_with('/')
+                    && let Ok(norm) = normalize_relative_path(raw)
+                {
+                    trailing_slash_roots.insert(norm);
+                }
+            }
+
+            let mut collapsed: Vec<String> = Vec::with_capacity(subsumed.len());
+            for root in subsumed {
+                let norm = normalize_relative_path(&root)?;
+                if !norm.is_empty() && !is_within_path_prefix(&self.config.root_path, &norm, false)
+                {
+                    return Err(SdkError::invalid_argument(
+                        "selected_roots escapes configured root_path",
+                    ));
+                }
+                collapsed.push(norm);
+            }
+            let effective_roots = subsume_normalized_path_roots(collapsed, false);
+
+            for root in effective_roots {
+                if sink.is_cancelled() {
+                    return Err(SdkError::cancelled("WebDAV discovery cancelled"));
+                }
+                if root.is_empty() {
+                    let start_dir = self.config.root_path.clone();
+                    if visited_dirs.insert(start_dir.clone()) {
+                        queue.push_back((start_dir, 0));
+                    }
+                    continue;
+                }
+
+                let prefer_dir = trailing_slash_roots.contains(&root);
+                let (probe_url, entries) =
+                    self.propfind_root_depth0(&root, prefer_dir, &|| sink.is_cancelled())?;
+
+                let matched = entries
+                    .into_iter()
+                    .filter_map(|e| {
+                        let (_, rel) = self.config.resolve_same_origin_href(&probe_url, &e.href)?;
+                        Some((rel, e))
+                    })
+                    .find(|(rel, _)| rel == &root);
+
+                let Some((rel_path, entry)) = matched else {
+                    continue;
+                };
+
+                if entry.is_collection {
+                    if visited_dirs.len() < MAX_VISITED_DIRS
+                        && visited_dirs.insert(rel_path.clone())
+                    {
+                        queue.push_back((rel_path, 0));
+                    }
+                } else {
+                    if rel_path.is_empty() || !seen_files.insert(rel_path.clone()) {
+                        continue;
+                    }
+                    let size = entry.content_length.unwrap_or(0);
+                    if max_size > 0 && size > max_size {
+                        continue;
+                    }
+                    if !filter.is_allowed(&rel_path) {
+                        continue;
+                    }
+                    self.emit_webdav_object(&rel_path, &entry, size, sink)?;
+                }
+            }
+        }
 
         while let Some((dir_rel, depth)) = queue.pop_front() {
             if sink.is_cancelled() {
@@ -399,8 +681,9 @@ impl WebDavConnector {
                     continue;
                 };
 
-                // Skip the directory itself returned in Depth: 1.
-                if rel_path == dir_rel {
+                // Skip the directory itself returned in Depth: 1, and enforce strict containment
+                // within `dir_rel` so a malicious/misconfigured server cannot escape `selected_roots`.
+                if rel_path == dir_rel || !is_within_path_prefix(&dir_rel, &rel_path, false) {
                     continue;
                 }
 
@@ -426,45 +709,11 @@ impl WebDavConnector {
                     continue;
                 }
 
-                let uri = self.config.format_object_uri(&rel_path);
-                let file_name = extract_file_name(&rel_path);
-                let extension = file_name.and_then(extract_extension);
-                let mtime_ns = entry
-                    .last_modified
-                    .as_deref()
-                    .and_then(parse_http_or_rfc3339_ns);
-
-                sink.emit_object(&DiscoveredObject {
-                    uri: &uri,
-                    source_id: &rel_path,
-                    total_bytes: size,
-                    mtime_ns,
-                    file_name,
-                    extension: extension.as_deref(),
-                    mime_hint: entry.content_type.as_deref(),
-                    opaque_key: &rel_path,
-                    etag_or_inode: entry.etag.as_deref(),
-                    content_sha256: None,
-                })?;
+                self.emit_webdav_object(&rel_path, &entry, size, sink)?;
             }
         }
 
         Ok(())
-    }
-
-    fn discover_objects(
-        &self,
-        ctx_max_file_size: u64,
-        include_globs_json: Option<&str>,
-        exclude_globs_json: Option<&str>,
-        callbacks: &mut DiscoverCallbacks<'_>,
-    ) -> SdkResult<()> {
-        self.discover_objects_with_sink(
-            ctx_max_file_size,
-            include_globs_json,
-            exclude_globs_json,
-            callbacks,
-        )
     }
 
     fn open_webdav_handle(
@@ -476,6 +725,11 @@ impl WebDavConnector {
         if rel_path.is_empty() {
             return Err(SdkError::invalid_argument(
                 "WebDAV opaque_key must not be empty",
+            ));
+        }
+        if !self.config.is_within_root_path(&rel_path) {
+            return Err(SdkError::permission_denied(
+                "WebDAV opaque_key is outside configured root_path",
             ));
         }
         if opts.mode == ConnectorOpenMode::RecordStream {
@@ -546,16 +800,27 @@ impl WebDavConnector {
                 "WebDAV write opaque_key must not be empty",
             ));
         }
+        if !self.config.is_within_root_path(&rel_path) {
+            return Err(SdkError::permission_denied(
+                "WebDAV write opaque_key is outside configured root_path",
+            ));
+        }
 
-        // Validate backup_uri capacity STRICTLY BEFORE any remote mutation (COPY / PUT).
+        // Validate backup_uri capacity and root_path boundaries STRICTLY BEFORE any remote mutation (COPY / PUT).
         let backup_plan = if req.create_backup_copy {
             let ext = req.backup_ext.unwrap_or(DEFAULT_BACKUP_EXT);
-            if ext.is_empty() || ext.chars().any(char::is_control) {
+            if ext.is_empty() || ext.chars().any(char::is_control) || ext.contains(['/', '\\', ':'])
+            {
                 return Err(SdkError::invalid_argument(
-                    "backup_ext must be non-empty and contain no control characters",
+                    "backup_ext must be non-empty and contain no path separators, ':', or control characters",
                 ));
             }
             let backup_rel = normalize_relative_path(&format!("{rel_path}{ext}"))?;
+            if !self.config.is_within_root_path(&backup_rel) {
+                return Err(SdkError::permission_denied(
+                    "WebDAV backup path is outside configured root_path",
+                ));
+            }
             let backup_uri_str = self.config.format_object_uri(&backup_rel);
             if backup_uri.capacity() < backup_uri_str.len() {
                 return Err(backup_uri.report_required_len(backup_uri_str.len()));
@@ -670,12 +935,14 @@ const fn effective_max_size(cfg_max: u64, ctx_max: u64) -> u64 {
     }
 }
 
+const PLUGIN_ABI_FLAGS: u32 = ADS_ABI_MINOR_V1_5;
+
 ads_plugin_sdk::export_native_plugin!(
     kind: connector,
     plugin: WebDavConnector,
     id: "ads-connector-webdav",
     version: env!("CARGO_PKG_VERSION"),
-    flags: ADS_ABI_MINOR_V1_4,
+    flags: PLUGIN_ABI_FLAGS,
 );
 
 #[cfg(test)]
@@ -917,6 +1184,8 @@ mod tests {
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_RANDOM_ACCESS, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_WRITE_BACK, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_TEST_CONNECTION, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_LIST_CHILDREN, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_MULTI_ROOT, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_RECORD_STREAM, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_CURSOR_RESUME, 0);
         assert_eq!(caps.uri_schemes, vec!["webdav", "webdavs"]);
@@ -1526,6 +1795,575 @@ mod tests {
                 .supports_random_access
         );
 
+        drop(srv_rt);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mock_webdav_list_children_same_origin_pagination_filter_and_validation() {
+        let srv_rt = PluginTokioRuntime::new("dav-mock-lc", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, _recorded) = spawn_mock_webdav(&srv_rt, |req| {
+            assert_eq!(req.method, "PROPFIND");
+            assert_eq!(req.header("depth"), Some("1"));
+            match req.target.as_str() {
+                "/dav/corp/hr/" => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/corp/hr/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/corp/hr/2026/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/corp/hr/2026/deep.txt</D:href><D:propstat><D:prop><D:getcontentlength>5</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/corp/hr/alpha.txt</D:href><D:propstat><D:prop><D:getcontentlength>10</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/corp/hr/beta.txt</D:href><D:propstat><D:prop><D:getcontentlength>20</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>http://evil.host/dav/corp/hr/stolen.txt</D:href><D:propstat><D:prop><D:getcontentlength>99</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                    </D:multistatus>"#,
+                ),
+                "/dav/corp/hr/2026/" => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/corp/hr/2026/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/corp/hr/2026/deep.txt</D:href><D:propstat><D:prop><D:getcontentlength>5</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                    </D:multistatus>"#,
+                ),
+                _ => MockResp::text(404, "not found"),
+            }
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": format!("http://127.0.0.1:{port}/dav"),
+            "root_path": "corp/hr"
+        }));
+
+        // Page 1 (page_size = 2): excludes self, deep grandchild, and cross-origin href
+        let p1 = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 2,
+                },
+                || false,
+            )
+            .expect("page 1");
+        assert!(p1.truncated);
+        assert!(p1.next_cursor.is_some());
+        assert_eq!(p1.entries.len(), 2);
+        assert_eq!(p1.entries[0].opaque_key, "corp/hr/2026");
+        assert_eq!(p1.entries[0].kind, ConnectorChildKind::Dir);
+        assert_eq!(p1.entries[0].display_name, "2026");
+        assert_eq!(p1.entries[1].opaque_key, "corp/hr/alpha.txt");
+        assert_eq!(p1.entries[1].kind, ConnectorChildKind::File);
+        assert_eq!(p1.entries[1].size_bytes, Some(10));
+
+        // Page 2
+        let p2 = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: p1.next_cursor.as_deref(),
+                    page_size: 2,
+                },
+                || false,
+            )
+            .expect("page 2");
+        assert!(!p2.truncated);
+        assert!(p2.next_cursor.is_none());
+        assert_eq!(p2.entries.len(), 1);
+        assert_eq!(p2.entries[0].opaque_key, "corp/hr/beta.txt");
+
+        // Subdirectory via parent_key
+        let sub = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: Some("corp/hr/2026"),
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect("sub");
+        assert_eq!(sub.entries.len(), 1);
+        assert_eq!(sub.entries[0].opaque_key, "corp/hr/2026/deep.txt");
+
+        // prefix_filter
+        let filtered = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: Some("alp"),
+                    cursor: None,
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect("filtered");
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].display_name, "alpha.txt");
+
+        // Cursor bound to different parent_key -> CURSOR_INVALID
+        assert_eq!(
+            plugin
+                .list_children_with_cancel(
+                    &ConnectorListRequest {
+                        parent_key: Some("corp/hr/2026"),
+                        prefix_filter: None,
+                        cursor: p1.next_cursor.as_deref(),
+                        page_size: 2,
+                    },
+                    || false,
+                )
+                .expect_err("cursor mismatch")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+
+        // page_size > 1000 -> INVALID_ARGUMENT
+        assert_eq!(
+            plugin
+                .list_children_with_cancel(
+                    &ConnectorListRequest {
+                        parent_key: None,
+                        prefix_filter: None,
+                        cursor: None,
+                        page_size: 1001,
+                    },
+                    || false,
+                )
+                .expect_err("page_size > 1000")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+
+        // Cancellation
+        assert_eq!(
+            plugin
+                .list_children_with_cancel(
+                    &ConnectorListRequest {
+                        parent_key: None,
+                        prefix_filter: None,
+                        cursor: None,
+                        page_size: 10,
+                    },
+                    || true,
+                )
+                .expect_err("cancelled")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_CANCELLED
+        );
+
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn mock_webdav_rejects_ssrf_traversal_and_escape_before_network() {
+        let srv_rt = PluginTokioRuntime::new("dav-mock-sec", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_webdav(&srv_rt, |_req| {
+            MockResp::text(500, "network must not be called")
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": format!("http://127.0.0.1:{port}/dav"),
+            "root_path": "corp/hr"
+        }));
+
+        for bad in [
+            "https://evil.host/x",
+            "http://169.254.169.254/latest",
+            "../finance",
+            "%2e%2e/x",
+            "corp/hr2",
+            "corp/hr2/secret.txt",
+            r"corp\hr",
+        ] {
+            assert_eq!(
+                plugin
+                    .list_children_with_cancel(
+                        &ConnectorListRequest {
+                            parent_key: Some(bad),
+                            prefix_filter: None,
+                            cursor: None,
+                            page_size: 10,
+                        },
+                        || false,
+                    )
+                    .expect_err(&format!("must reject list_children({bad:?})"))
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+            );
+            let mut sink = PathSink::default();
+            assert_eq!(
+                plugin
+                    .discover_objects_with_roots_sink(0, None, None, &[bad.to_owned()], &mut sink)
+                    .expect_err(&format!("must reject selected_roots({bad:?})"))
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+            );
+        }
+
+        assert!(
+            recorded.lock().expect("lock").is_empty(),
+            "0 HTTP requests must be made for invalid keys"
+        );
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn mock_webdav_discover_v2_selected_roots_prunes_unselected_branches() {
+        let srv_rt = PluginTokioRuntime::new("dav-mock-roots", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_webdav(&srv_rt, |req| {
+            assert_eq!(req.method, "PROPFIND");
+            match (req.header("depth"), req.target.as_str()) {
+                (Some("0"), "/dav/hr" | "/dav/hr/") => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/hr/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                    </D:multistatus>"#,
+                ),
+                (Some("1"), "/dav/hr/") => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/hr/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/hr/doc.txt</D:href><D:propstat><D:prop><D:getcontentlength>12</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                    </D:multistatus>"#,
+                ),
+                (Some("0"), "/dav/finance/single.txt") => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/finance/single.txt</D:href><D:propstat><D:prop><D:getcontentlength>8</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                    </D:multistatus>"#,
+                ),
+                _ => MockResp::text(404, "unexpected PROPFIND"),
+            }
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": format!("http://127.0.0.1:{port}/dav")
+        }));
+
+        let mut sink = PathSink::default();
+        let roots = vec![
+            String::from("hr"),
+            String::from("hr/sub"),
+            String::from("finance/single.txt"),
+        ];
+        plugin
+            .discover_objects_with_roots_sink(0, None, None, &roots, &mut sink)
+            .expect("discover selected_roots");
+
+        let mut paths = sink.paths;
+        paths.sort();
+        assert_eq!(paths, vec!["finance/single.txt", "hr/doc.txt"]);
+
+        let reqs = recorded.lock().expect("lock");
+        // Unselected root "/" and unselected branch "/dav/finance/" must NEVER be probed via PROPFIND.
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| r.target == "/dav/" || r.target == "/dav/finance/")
+        );
+        assert!(!reqs.iter().any(|r| r.target.contains("/hr/sub")));
+        drop(reqs);
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn mock_webdav_blocks_out_of_root_href_handles_301_trailing_slash_and_collapses_dots() {
+        let srv_rt = PluginTokioRuntime::new("dav-mock-f2", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_webdav(&srv_rt, |req| {
+            assert_eq!(req.method, "PROPFIND");
+            match (req.header("depth"), req.target.as_str()) {
+                // Simulate server returning 301 when collection is probed without trailing `/`.
+                (Some("0"), "/dav/hr") => {
+                    MockResp::text(301, "Moved Permanently").with_header("Location", "/dav/hr/")
+                }
+                (Some("0"), "/dav/hr/") => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/hr/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                    </D:multistatus>"#,
+                ),
+                // Depth: 1 maliciously includes out-of-root sibling `/dav/finance/secret.txt` and `/dav/hr2/`.
+                (Some("1"), "/dav/hr/") => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/hr/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/hr/ok.txt</D:href><D:propstat><D:prop><D:getcontentlength>10</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/finance/secret.txt</D:href><D:propstat><D:prop><D:getcontentlength>99</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/hr2/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                    </D:multistatus>"#,
+                ),
+                _ => MockResp::text(404, "unexpected PROPFIND"),
+            }
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": format!("http://127.0.0.1:{port}/dav")
+        }));
+
+        // 1. list_children collapses `.` segments in parent_key
+        let page = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: Some("./hr"),
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect("list_children with dot segment");
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].opaque_key, "hr/ok.txt");
+
+        // 2. discover_v2 recovers from 301 trailing-slash on Depth:0, collapses `.`, and
+        //    strictly drops out-of-root hrefs `/dav/finance/secret.txt` and `/dav/hr2/`.
+        recorded.lock().expect("lock").clear();
+        let mut sink = PathSink::default();
+        plugin
+            .discover_objects_with_roots_sink(
+                0,
+                None,
+                None,
+                &[String::from("hr"), String::from("./hr")],
+                &mut sink,
+            )
+            .expect("discover");
+        assert_eq!(sink.paths, vec!["hr/ok.txt"]);
+        let reqs = recorded.lock().expect("lock");
+        assert!(!reqs.iter().any(|r| r.target.contains("hr2")));
+        assert!(!reqs.iter().any(|r| r.target.contains("finance")));
+        // 301 on /dav/hr -> fallback 207 on /dav/hr/ -> Depth:1 on /dav/hr/ (3 requests total, no duplicate for `./hr`)
+        assert_eq!(reqs.len(), 3);
+        drop(reqs);
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn exported_abi_flags_advertise_v1_5() {
+        assert_eq!(PLUGIN_ABI_FLAGS, ADS_ABI_MINOR_V1_5);
+        let entry: unsafe extern "C" fn(
+            *const ads_plugin_sdk::AdsHostApiV1,
+            *mut ads_plugin_sdk::AdsPluginDescriptorV1,
+        ) -> i32 = ads_plugin_entry_v1;
+        assert_ne!(entry as usize, 0);
+    }
+
+    #[test]
+    fn mock_webdav_list_children_rejects_file_parent_key_and_invalid_cursor_before_network() {
+        let srv_rt =
+            PluginTokioRuntime::new("dav-mock-f6-f12", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_webdav(&srv_rt, |req| {
+            assert_eq!(req.method, "PROPFIND");
+            match req.target.as_str() {
+                "/dav/corp/hr/doc.txt/" | "/dav/corp/hr/doc.txt" => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response>
+                        <D:href>/dav/corp/hr/doc.txt</D:href>
+                        <D:propstat>
+                          <D:prop><D:getcontentlength>42</D:getcontentlength></D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>"#,
+                ),
+                "/dav/corp/hr/" => MockResp::text(
+                    207,
+                    r#"<D:multistatus xmlns:D="DAV:">
+                      <D:response><D:href>/dav/corp/hr/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/corp/hr/a.txt</D:href><D:propstat><D:prop><D:getcontentlength>1</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                      <D:response><D:href>/dav/corp/hr/b.txt</D:href><D:propstat><D:prop><D:getcontentlength>2</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                    </D:multistatus>"#,
+                ),
+                _ => MockResp::text(404, "unexpected"),
+            }
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": format!("http://127.0.0.1:{port}/dav"),
+            "root_path": "corp/hr"
+        }));
+
+        // 1. File parent_key -> ADS_ERR_INVALID_ARGUMENT
+        let file_err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: Some("corp/hr/doc.txt"),
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("file parent_key must be rejected");
+        assert_eq!(
+            file_err.status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+
+        // Fetch a valid cursor for parent_key = None
+        let p1 = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: None,
+                    page_size: 1,
+                },
+                || false,
+            )
+            .expect("page 1");
+        let valid_cursor = p1.next_cursor.expect("cursor");
+
+        // Clear recorded requests to verify 0 network calls on invalid/mismatched cursors
+        recorded.lock().expect("lock").clear();
+
+        // 2. Corrupted cursor -> ADS_ERR_CURSOR_INVALID with 0 HTTP requests
+        let bad_cursor_err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: None,
+                    prefix_filter: None,
+                    cursor: Some("not-a-valid-cursor!!!"),
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("corrupted cursor must fail");
+        assert_eq!(
+            bad_cursor_err.status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+
+        // 3. Mismatched parent_key cursor -> ADS_ERR_CURSOR_INVALID with 0 HTTP requests
+        let foreign_cursor_err = plugin
+            .list_children_with_cancel(
+                &ConnectorListRequest {
+                    parent_key: Some("corp/hr/sub"),
+                    prefix_filter: None,
+                    cursor: Some(&valid_cursor),
+                    page_size: 10,
+                },
+                || false,
+            )
+            .expect_err("mismatched parent_key cursor must fail");
+        assert_eq!(
+            foreign_cursor_err.status(),
+            ads_plugin_sdk::error::ADS_ERR_CURSOR_INVALID
+        );
+
+        assert!(
+            recorded.lock().expect("lock").is_empty(),
+            "0 HTTP requests must be made for invalid or mismatched cursors"
+        );
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn direct_access_rejects_keys_outside_configured_root_path() {
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": "http://127.0.0.1:9/dav",
+            "root_path": "corp/hr"
+        }));
+
+        assert_eq!(
+            plugin
+                .open_object("corp/hr2/secret.txt", ConnectorOpenMode::Read)
+                .expect_err("open outside root_path must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        let payload = b"blocked";
+        let req_out = ConnectorWriteRequest {
+            opaque_key: "corp/hr2/secret.txt",
+            total_bytes: payload.len() as u64,
+            expected_size_bytes: None,
+            expected_mtime_ns: None,
+            expected_etag: None,
+            content_sha256: None,
+            content_type: None,
+            create_backup_copy: false,
+            backup_ext: None,
+        };
+        let mut bbuf = [std::mem::MaybeUninit::uninit(); 64];
+        let mut bslice = MutableSlice::new(&mut bbuf);
+        assert_eq!(
+            plugin
+                .write_object_with_reader(&req_out, &mut slice_reader(payload), &mut bslice)
+                .expect_err("write outside root_path must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+    }
+
+    #[test]
+    fn write_object_rejects_bad_backup_ext_and_backup_path_escape_before_network() {
+        let srv_rt =
+            PluginTokioRuntime::new("dav-mock-backup-guard", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_webdav(&srv_rt, |_req| {
+            MockResp::text(500, "unexpected network call")
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": format!("http://127.0.0.1:{port}/dav"),
+            "root_path": "corp/hr"
+        }));
+
+        let payload = b"blocked";
+        let mut bbuf = [std::mem::MaybeUninit::uninit(); 128];
+        let mut bslice = MutableSlice::new(&mut bbuf);
+
+        // 1. backup_ext containing '/', '\\', or ':' -> INVALID_ARGUMENT with 0 HTTP requests
+        for bad_ext in ["/evil.bak", "\\evil.bak", ":evil.bak", "/../escape.bak"] {
+            let req = ConnectorWriteRequest {
+                opaque_key: "corp/hr/doc.txt",
+                total_bytes: payload.len() as u64,
+                expected_size_bytes: None,
+                expected_mtime_ns: None,
+                expected_etag: None,
+                content_sha256: None,
+                content_type: None,
+                create_backup_copy: true,
+                backup_ext: Some(bad_ext),
+            };
+            let err = plugin
+                .write_object_with_reader(&req, &mut slice_reader(payload), &mut bslice)
+                .expect_err("bad backup_ext must be rejected");
+            assert_eq!(
+                err.status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT,
+                "expected InvalidArgument for backup_ext={bad_ext:?}"
+            );
+        }
+
+        // 2. backup_rel escaping root_path (root_path = "corp/hr", opaque_key = "corp/hr",
+        //    backup_ext = ".ads.bak" -> "corp/hr.ads.bak") -> PERMISSION_DENIED with 0 HTTP requests
+        let req_escape = ConnectorWriteRequest {
+            opaque_key: "corp/hr",
+            total_bytes: payload.len() as u64,
+            expected_size_bytes: None,
+            expected_mtime_ns: None,
+            expected_etag: None,
+            content_sha256: None,
+            content_type: None,
+            create_backup_copy: true,
+            backup_ext: Some(".ads.bak"),
+        };
+        let err = plugin
+            .write_object_with_reader(&req_escape, &mut slice_reader(payload), &mut bslice)
+            .expect_err("backup_rel outside root_path must be rejected");
+        assert_eq!(
+            err.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        assert!(
+            recorded.lock().expect("lock").is_empty(),
+            "0 HTTP requests must be made for rejected backup_ext or backup_rel"
+        );
         drop(srv_rt);
     }
 

@@ -164,22 +164,56 @@ pub async fn fetch_server_version(conn: &mut Conn, cfg: &MySqlConfig) -> SdkResu
     Ok(version)
 }
 
-/// Discovers tables and views in the configured MySQL/MariaDB database.
-pub async fn discover_tables(cfg: &MySqlConfig) -> SdkResult<Vec<DiscoveredTable>> {
-    let mut conn = connect_read_only(cfg).await?;
-    let rows: Vec<(String, u64)> = tokio::time::timeout(
-        cfg.query_timeout,
-        conn.query(
-            "SELECT table_name, \
-                    CAST(COALESCE(data_length, 0) + COALESCE(index_length, 0) AS UNSIGNED) \
-             FROM information_schema.tables \
-             WHERE table_schema = DATABASE() \
-             ORDER BY table_name",
-        ),
+/// System catalog query listing all tables/views in `DATABASE()` (no `COUNT(*)`).
+pub const MYSQL_DISCOVER_TABLES_SQL: &str = "SELECT table_name, \
+        CAST(COALESCE(data_length, 0) + COALESCE(index_length, 0) AS UNSIGNED) \
+ FROM information_schema.tables \
+ WHERE table_schema = DATABASE() \
+ ORDER BY table_name";
+
+/// Builds the parameterized system catalog query for discovering MySQL/MariaDB tables.
+#[must_use]
+pub fn build_discover_tables_sql(table_count: usize) -> String {
+    if table_count == 0 {
+        return MYSQL_DISCOVER_TABLES_SQL.to_owned();
+    }
+    let placeholders = vec!["?"; table_count].join(", ");
+    format!(
+        "SELECT table_name, \
+                CAST(COALESCE(data_length, 0) + COALESCE(index_length, 0) AS UNSIGNED) \
+         FROM information_schema.tables \
+         WHERE table_schema = DATABASE() AND table_name IN ({placeholders}) \
+         ORDER BY table_name"
     )
-    .await
-    .map_err(|_| SdkError::io("mysql table discovery timed out"))?
-    .map_err(|err| map_mysql_error(cfg, "mysql table discovery failed", &err))?;
+}
+
+/// Discovers tables and views in the configured MySQL/MariaDB database, optionally filtered
+/// to a parameterized list of table names.
+pub async fn discover_tables_filtered(
+    cfg: &MySqlConfig,
+    tables: Option<&[String]>,
+) -> SdkResult<Vec<DiscoveredTable>> {
+    let mut conn = connect_read_only(cfg).await?;
+    let rows: Vec<(String, u64)> = match tables {
+        Some(names) if !names.is_empty() => {
+            let sql = build_discover_tables_sql(names.len());
+            let params: Vec<Value> = names
+                .iter()
+                .map(|name| Value::Bytes(name.as_bytes().to_vec()))
+                .collect();
+            tokio::time::timeout(
+                cfg.query_timeout,
+                conn.exec(sql, Params::Positional(params)),
+            )
+            .await
+            .map_err(|_| SdkError::io("mysql table discovery timed out"))?
+            .map_err(|err| map_mysql_error(cfg, "mysql table discovery failed", &err))?
+        }
+        _ => tokio::time::timeout(cfg.query_timeout, conn.query(MYSQL_DISCOVER_TABLES_SQL))
+            .await
+            .map_err(|_| SdkError::io("mysql table discovery timed out"))?
+            .map_err(|err| map_mysql_error(cfg, "mysql table discovery failed", &err))?,
+    };
 
     Ok(rows
         .into_iter()
@@ -188,6 +222,11 @@ pub async fn discover_tables(cfg: &MySqlConfig) -> SdkResult<Vec<DiscoveredTable
             estimated_bytes,
         })
         .collect())
+}
+
+/// Discovers tables and views in the configured MySQL/MariaDB database.
+pub async fn discover_tables(cfg: &MySqlConfig) -> SdkResult<Vec<DiscoveredTable>> {
+    discover_tables_filtered(cfg, None).await
 }
 
 /// Inspects columns and primary key metadata for a single MySQL/MariaDB table.

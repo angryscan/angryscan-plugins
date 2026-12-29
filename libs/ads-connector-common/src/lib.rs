@@ -2,6 +2,7 @@
 
 pub mod fast_scan;
 pub mod filter;
+pub mod hierarchy;
 pub mod retry;
 pub mod row_locator;
 pub mod runtime;

@@ -1,15 +1,22 @@
-//! Read-only Apache `HiveServer2` tabular connector plugin (`ADS_ABI_V1` v1.4).
+//! Read-only Apache `HiveServer2` tabular connector plugin (`ADS_ABI_V1` v1.5).
 
 pub mod config;
 pub mod sql_gen;
 pub mod tcliservice;
 pub mod thrift;
 
+#[cfg(test)]
+mod hierarchy_tests;
+
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
 use ads_connector_common::fast_scan::{FastScanLimiter, build_record_row, effective_batch_limit};
 use ads_connector_common::filter::{PathGlobFilter, compile_glob_filter};
+use ads_connector_common::hierarchy::{
+    paginate_entries_with_cancel, validate_keyset_cursor, validate_list_request,
+};
 use ads_connector_common::row_locator::{TypedKeyValue, encode_row_locator, parse_reveal_segments};
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
 use ads_plugin::native_abi::ADS_READ_PLAN_FAST_SCAN;
@@ -20,14 +27,16 @@ use ads_plugin_sdk::traits::{
     NativePlugin, OwnedRecordRow,
 };
 use ads_plugin_sdk::{
-    ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
-    ADS_CONNECTOR_CAP_RECORD_STREAM, ADS_CONNECTOR_CAP_TEST_CONNECTION, ConnectorCallCancel,
-    ConnectorCancelToken, HostContext, SdkError, SdkResult,
+    ADS_ABI_MINOR_V1_5, ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+    ADS_CONNECTOR_CAP_LIST_CHILDREN, ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RECORD_STREAM,
+    ADS_CONNECTOR_CAP_TEST_CONNECTION, ConnectorCallCancel, ConnectorCancelToken,
+    ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint, ConnectorListPage,
+    ConnectorListRequest, HostContext, SdkError, SdkResult,
 };
 
-use crate::config::{HiveConfig, HiveTableKey};
+use crate::config::{HiveConfig, HiveRootSelection, HiveTableKey};
 use crate::sql_gen::{HIVE_CURSOR_VERSION, HiveCursor, build_reveal_query, build_select_query};
-use crate::tcliservice::{HandleId, HiveClient, HiveColumnInfo, HiveKeyKind};
+use crate::tcliservice::{DiscoveredHiveTable, HandleId, HiveClient, HiveColumnInfo, HiveKeyKind};
 
 /// Native Apache `HiveServer2` tabular connector plugin.
 pub struct HiveConnector {
@@ -93,7 +102,9 @@ impl ConnectorPlugin for HiveConnector {
             cap_flags: ADS_CONNECTOR_CAP_RECORD_STREAM
                 | ADS_CONNECTOR_CAP_CURSOR_RESUME
                 | ADS_CONNECTOR_CAP_TEST_CONNECTION
-                | ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+                | ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN
+                | ADS_CONNECTOR_CAP_LIST_CHILDREN
+                | ADS_CONNECTOR_CAP_MULTI_ROOT,
             max_concurrent_opens: 4,
             uri_schemes: vec![String::from("hive"), String::from("hive2")],
         }
@@ -119,9 +130,12 @@ impl ConnectorPlugin for HiveConnector {
     }
 
     fn discover(&self, callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
+        if callbacks.is_cancelled() {
+            return Err(SdkError::cancelled("hive discovery cancelled"));
+        }
         let filter =
             PathGlobFilter::compile(&self.config.include_tables, &self.config.exclude_tables)?;
-        self.discover_with_filter(&filter, callbacks)
+        self.discover_with_filter(&filter, None, callbacks)
     }
 
     fn discover_v2(
@@ -130,13 +144,17 @@ impl ConnectorPlugin for HiveConnector {
         ctx: &ConnectorDiscoverContext<'_>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
-        let filter = compile_glob_filter(
-            &self.config.include_tables,
-            &self.config.exclude_tables,
-            ctx.include_globs_json,
-            ctx.exclude_globs_json,
-        )?;
-        self.discover_with_filter(&filter, callbacks)
+        let (filter, selection) = self.prepare_discover_v2(ctx, || callbacks.is_cancelled())?;
+        self.discover_with_filter(&filter, selection.as_ref(), callbacks)
+    }
+
+    fn list_children(
+        &self,
+        _host: &HostContext<'_>,
+        req: &ConnectorListRequest<'_>,
+        cancel: &ConnectorCallCancel<'_>,
+    ) -> SdkResult<ConnectorListPage> {
+        self.list_children_with_cancel(req, || cancel.is_cancelled())
     }
 
     fn open_object(
@@ -261,6 +279,7 @@ impl HiveConnector {
     fn reveal_bytes(&self, segments_json: &[u8]) -> SdkResult<Vec<u8>> {
         let target = parse_reveal_segments(segments_json, Some("Hive"))?;
         let database = target.schema.as_deref().unwrap_or_default();
+        self.config.validate_database_access(database, "database")?;
         let configured_keys = self.config.effective_reveal_columns();
         if configured_keys.is_empty() {
             return Err(SdkError::unsupported(
@@ -298,9 +317,60 @@ impl HiveConnector {
         Ok(text.into_bytes())
     }
 
+    fn prepare_discover_v2(
+        &self,
+        ctx: &ConnectorDiscoverContext<'_>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> SdkResult<(PathGlobFilter, Option<HiveRootSelection>)> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("hive discovery cancelled"));
+        }
+        let filter = compile_glob_filter(
+            &self.config.include_tables,
+            &self.config.exclude_tables,
+            ctx.include_globs_json,
+            ctx.exclude_globs_json,
+        )?;
+        let selection = if ctx.selected_roots.is_empty() {
+            None
+        } else {
+            Some(self.config.parse_selected_roots(&ctx.selected_roots)?)
+        };
+        Ok((filter, selection))
+    }
+
+    fn list_children_with_cancel(
+        &self,
+        req: &ConnectorListRequest<'_>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> SdkResult<ConnectorListPage> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("hive list_children cancelled"));
+        }
+        let validated = validate_list_request(req)?;
+        let _ = validate_keyset_cursor(&validated)?;
+        self.config.parse_parent_key(validated.parent_key)?;
+        let filter =
+            PathGlobFilter::compile(&self.config.include_tables, &self.config.exclude_tables)?;
+
+        let cfg = self.config.clone();
+        let tables = self.runtime.block_on_cancellable(
+            async move {
+                let (mut client, _) = HiveClient::connect_and_open_session(&cfg).await?;
+                let tables_res = client.get_tables(&cfg.database).await;
+                let _ = client.close_session().await;
+                tables_res
+            },
+            &is_cancelled,
+        )?;
+        let entries = build_table_child_entries(&self.config, tables, &filter)?;
+        paginate_entries_with_cancel(entries, req, is_cancelled, false)
+    }
+
     fn discover_with_filter(
         &self,
         filter: &PathGlobFilter,
+        selection: Option<&HiveRootSelection>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
         let cfg = self.config.clone();
@@ -314,14 +384,12 @@ impl HiveConnector {
             || callbacks.is_cancelled(),
         )?;
 
-        for table in tables {
+        let filtered = filter_discovered_tables(&self.config, tables, filter, selection);
+        for table in filtered {
             if callbacks.is_cancelled() {
                 return Err(SdkError::cancelled("hive discovery cancelled"));
             }
             let qualified = format!("{}.{}", table.database, table.table);
-            if !filter.is_allowed(&qualified) {
-                continue;
-            }
             let uri = self.config.format_table_uri(&table.database, &table.table);
             let opaque_key = HiveTableKey {
                 database: table.database.clone(),
@@ -355,6 +423,8 @@ impl HiveConnector {
             ));
         }
         let table_key = HiveTableKey::from_opaque_key(opaque_key)?;
+        self.config
+            .validate_database_access(&table_key.database, "opaque_key")?;
         let validated_cursor = if let Some(raw_cursor) = opts.resume_cursor {
             Some(HiveCursor::decode_and_validate(
                 raw_cursor,
@@ -698,12 +768,82 @@ fn build_optional_row_locator(
     Ok(Some(encode_row_locator(&pairs)?))
 }
 
+/// Builds table-level [`ConnectorChildEntry`] items for Hive `list_children`.
+pub fn build_table_child_entries(
+    config: &HiveConfig,
+    tables: Vec<DiscoveredHiveTable>,
+    filter: &PathGlobFilter,
+) -> SdkResult<Vec<ConnectorChildEntry>> {
+    let mut entries = Vec::with_capacity(tables.len());
+    for table in tables {
+        if config
+            .validate_database_access(&table.database, "database")
+            .is_err()
+        {
+            continue;
+        }
+        let qualified = format!("{}.{}", table.database, table.table);
+        if !filter.is_allowed(&qualified) {
+            continue;
+        }
+        let opaque_key = HiveTableKey {
+            database: table.database,
+            table: table.table.clone(),
+        }
+        .to_opaque_key()?;
+        entries.push(ConnectorChildEntry {
+            kind: ConnectorChildKind::Table,
+            has_children_hint: ConnectorHasChildrenHint::False,
+            item_count_hint: None,
+            size_bytes: None,
+            opaque_key,
+            display_name: table.table,
+        });
+    }
+    Ok(entries)
+}
+
+/// Filters and deduplicates discovered Hive tables against config scope, glob `filter`, and `selection`.
+#[must_use]
+pub fn filter_discovered_tables(
+    config: &HiveConfig,
+    tables: Vec<DiscoveredHiveTable>,
+    filter: &PathGlobFilter,
+    selection: Option<&HiveRootSelection>,
+) -> Vec<DiscoveredHiveTable> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(tables.len());
+    for table in tables {
+        if config
+            .validate_database_access(&table.database, "database")
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(sel) = selection
+            && !sel.matches(&table.table)
+        {
+            continue;
+        }
+        let qualified = format!("{}.{}", table.database, table.table);
+        if !filter.is_allowed(&qualified) {
+            continue;
+        }
+        if seen.insert((table.database.clone(), table.table.clone())) {
+            out.push(table);
+        }
+    }
+    out
+}
+
+const PLUGIN_ABI_FLAGS: u32 = ADS_ABI_MINOR_V1_5;
+
 ads_plugin_sdk::export_native_plugin!(
     kind: connector,
     plugin: HiveConnector,
     id: "ads-connector-hive",
     version: env!("CARGO_PKG_VERSION"),
-    flags: ADS_ABI_MINOR_V1_4,
+    flags: PLUGIN_ABI_FLAGS,
 );
 
 #[cfg(test)]
@@ -937,10 +1077,13 @@ mod tests {
         };
 
         let caps = plugin.capabilities();
+        assert_eq!(PLUGIN_ABI_FLAGS, ADS_ABI_MINOR_V1_5);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_RECORD_STREAM, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_CURSOR_RESUME, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_TEST_CONNECTION, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_LIST_CHILDREN, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_MULTI_ROOT, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_WRITE_BACK, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_BYTE_READ, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_RANDOM_ACCESS, 0);
@@ -1128,6 +1271,7 @@ mod tests {
             serde_json::json!({
                 "host": "127.0.0.1",
                 "port": port,
+                "database": "dw",
                 "username": "ro",
                 "password": "hive-secret-password"
             })

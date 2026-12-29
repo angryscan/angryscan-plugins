@@ -1,14 +1,21 @@
-//! Read-only `ClickHouse` tabular connector plugin (`ADS_ABI_V1` v1.4).
+//! Read-only `ClickHouse` tabular connector plugin (`ADS_ABI_V1` v1.5).
 
 pub mod client;
 pub mod config;
 pub mod sql_gen;
 
+#[cfg(test)]
+mod hierarchy_tests;
+
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
 use ads_connector_common::fast_scan::{FastScanLimiter, build_record_row, effective_batch_limit};
-use ads_connector_common::filter::compile_glob_filter;
+use ads_connector_common::filter::{PathGlobFilter, compile_glob_filter};
+use ads_connector_common::hierarchy::{
+    paginate_entries_with_cancel, validate_keyset_cursor, validate_list_request,
+};
 use ads_connector_common::row_locator::{TypedKeyValue, encode_row_locator, parse_reveal_segments};
 use ads_connector_common::runtime::{DEFAULT_WORKER_THREADS, PluginTokioRuntime};
 use ads_plugin::native_abi::ADS_READ_PLAN_FAST_SCAN;
@@ -19,15 +26,19 @@ use ads_plugin_sdk::traits::{
     NativePlugin, OwnedRecordRow,
 };
 use ads_plugin_sdk::{
-    ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
-    ADS_CONNECTOR_CAP_RECORD_STREAM, ADS_CONNECTOR_CAP_TEST_CONNECTION, ConnectorCallCancel,
-    ConnectorCancelToken, HostContext, SdkError, SdkResult,
+    ADS_ABI_MINOR_V1_5, ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+    ADS_CONNECTOR_CAP_LIST_CHILDREN, ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RECORD_STREAM,
+    ADS_CONNECTOR_CAP_TEST_CONNECTION, ConnectorCallCancel, ConnectorCancelToken,
+    ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint, ConnectorListPage,
+    ConnectorListRequest, HostContext, SdkError, SdkResult,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{ClickHouseClient, ColumnInfo, DiscoveredTable};
-use crate::config::{ClickHouseConfig, ClickHouseTableKey};
+use crate::config::{
+    ClickHouseConfig, ClickHouseDatabaseKey, ClickHouseRootSelection, ClickHouseTableKey,
+};
 use crate::sql_gen::{CH_CURSOR_VERSION, ChCursor, build_reveal_query, build_select_query};
 
 /// Native `ClickHouse` tabular connector plugin.
@@ -116,7 +127,9 @@ impl ConnectorPlugin for ClickHouseConnector {
             cap_flags: ADS_CONNECTOR_CAP_RECORD_STREAM
                 | ADS_CONNECTOR_CAP_CURSOR_RESUME
                 | ADS_CONNECTOR_CAP_TEST_CONNECTION
-                | ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN,
+                | ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN
+                | ADS_CONNECTOR_CAP_LIST_CHILDREN
+                | ADS_CONNECTOR_CAP_MULTI_ROOT,
             max_concurrent_opens: 4,
             uri_schemes: vec![String::from("clickhouse"), String::from("ch")],
         }
@@ -133,7 +146,12 @@ impl ConnectorPlugin for ClickHouseConnector {
     }
 
     fn discover(&self, callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
-        self.emit_discovered_tables(None, None, callbacks)
+        if callbacks.is_cancelled() {
+            return Err(SdkError::cancelled("clickhouse discovery cancelled"));
+        }
+        let filter =
+            PathGlobFilter::compile(&self.config.include_tables, &self.config.exclude_tables)?;
+        self.emit_discovered_tables(&filter, None, callbacks)
     }
 
     fn discover_v2(
@@ -142,7 +160,17 @@ impl ConnectorPlugin for ClickHouseConnector {
         ctx: &ConnectorDiscoverContext<'_>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
-        self.emit_discovered_tables(ctx.include_globs_json, ctx.exclude_globs_json, callbacks)
+        let (filter, selection) = self.prepare_discover_v2(ctx, || callbacks.is_cancelled())?;
+        self.emit_discovered_tables(&filter, selection.as_ref(), callbacks)
+    }
+
+    fn list_children(
+        &self,
+        _host: &HostContext<'_>,
+        req: &ConnectorListRequest<'_>,
+        cancel: &ConnectorCallCancel<'_>,
+    ) -> SdkResult<ConnectorListPage> {
+        self.list_children_with_cancel(req, || cancel.is_cancelled())
     }
 
     fn open_object(
@@ -266,6 +294,7 @@ impl ClickHouseConnector {
     fn reveal_bytes(&self, segments_json: &[u8]) -> SdkResult<Vec<u8>> {
         let target = parse_reveal_segments(segments_json, Some("ClickHouse"))?;
         let database = target.schema.as_deref().unwrap_or_default();
+        self.config.validate_database_access(database, "database")?;
         let configured_keys = self.config.reveal_keys_for(database, &target.table);
         if configured_keys.is_empty() {
             return Err(SdkError::unsupported(
@@ -307,46 +336,102 @@ impl ClickHouseConnector {
         ))
     }
 
-    fn discover_filtered_tables<C: Fn() -> bool>(
+    fn prepare_discover_v2(
         &self,
-        include_globs_json: Option<&str>,
-        exclude_globs_json: Option<&str>,
-        is_cancelled: C,
-    ) -> SdkResult<Vec<DiscoveredTable>> {
+        ctx: &ConnectorDiscoverContext<'_>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> SdkResult<(PathGlobFilter, Option<ClickHouseRootSelection>)> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("clickhouse discovery cancelled"));
+        }
         let filter = compile_glob_filter(
             &self.config.include_tables,
             &self.config.exclude_tables,
-            include_globs_json,
-            exclude_globs_json,
+            ctx.include_globs_json,
+            ctx.exclude_globs_json,
         )?;
-        let client = self.client.clone();
-        let tables = self
-            .runtime
-            .block_on_cancellable(client.discover_tables(&is_cancelled), &is_cancelled)?;
+        let selection = if ctx.selected_roots.is_empty() {
+            None
+        } else {
+            Some(self.config.parse_selected_roots(&ctx.selected_roots)?)
+        };
+        Ok((filter, selection))
+    }
 
-        let mut filtered = Vec::with_capacity(tables.len());
-        for table in tables {
-            if is_cancelled() {
-                return Err(SdkError::cancelled("clickhouse discovery cancelled"));
-            }
-            let qualified = format!("{}.{}", table.database, table.table);
-            if filter.is_allowed(&qualified) {
-                filtered.push(table);
-            }
+    fn list_children_with_cancel(
+        &self,
+        req: &ConnectorListRequest<'_>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> SdkResult<ConnectorListPage> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("clickhouse list_children cancelled"));
         }
-        Ok(filtered)
+        let validated = validate_list_request(req)?;
+        let _ = validate_keyset_cursor(&validated)?;
+        let target_db = self.config.parse_parent_key(validated.parent_key)?;
+
+        let client = self.client.clone();
+        let entries = match target_db {
+            None => {
+                let dbs = self
+                    .runtime
+                    .block_on_cancellable(client.list_databases(&is_cancelled), &is_cancelled)?;
+                build_database_child_entries(&self.config, dbs)?
+            }
+            Some(db) => {
+                let filter = PathGlobFilter::compile(
+                    &self.config.include_tables,
+                    &self.config.exclude_tables,
+                )?;
+                let target_dbs = [db];
+                let tables = self.runtime.block_on_cancellable(
+                    client.discover_tables_for_databases(&target_dbs, &is_cancelled),
+                    &is_cancelled,
+                )?;
+                build_table_child_entries(&self.config, tables, &filter)?
+            }
+        };
+
+        paginate_entries_with_cancel(entries, req, is_cancelled, false)
+    }
+
+    fn discover_filtered_tables<C: Fn() -> bool>(
+        &self,
+        filter: &PathGlobFilter,
+        selection: Option<&ClickHouseRootSelection>,
+        is_cancelled: C,
+    ) -> SdkResult<Vec<DiscoveredTable>> {
+        if is_cancelled() {
+            return Err(SdkError::cancelled("clickhouse discovery cancelled"));
+        }
+        let client = self.client.clone();
+        let target_dbs: Vec<String> = match selection {
+            Some(sel) => sel.target_databases(),
+            None => self.config.databases.clone(),
+        };
+        let tables = self.runtime.block_on_cancellable(
+            client.discover_tables_for_databases(&target_dbs, &is_cancelled),
+            &is_cancelled,
+        )?;
+        if is_cancelled() {
+            return Err(SdkError::cancelled("clickhouse discovery cancelled"));
+        }
+        Ok(filter_discovered_tables(
+            &self.config,
+            tables,
+            filter,
+            selection,
+        ))
     }
 
     fn emit_discovered_tables(
         &self,
-        include_globs_json: Option<&str>,
-        exclude_globs_json: Option<&str>,
+        filter: &PathGlobFilter,
+        selection: Option<&ClickHouseRootSelection>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
         let tables =
-            self.discover_filtered_tables(include_globs_json, exclude_globs_json, || {
-                callbacks.is_cancelled()
-            })?;
+            self.discover_filtered_tables(filter, selection, || callbacks.is_cancelled())?;
 
         for table in tables {
             if callbacks.is_cancelled() {
@@ -386,6 +471,8 @@ impl ClickHouseConnector {
             ));
         }
         let table_key = ClickHouseTableKey::from_opaque_key(opaque_key)?;
+        self.config
+            .validate_database_access(&table_key.database, "opaque_key")?;
         let client = self.client.clone();
         let cancel = opts.cancel.clone();
 
@@ -666,12 +753,108 @@ fn build_optional_row_locator(
     Ok(Some(encode_row_locator(&pairs)?))
 }
 
+/// Builds database-level [`ConnectorChildEntry`] items for `ClickHouse` `list_children`.
+pub fn build_database_child_entries(
+    config: &ClickHouseConfig,
+    databases: Vec<String>,
+) -> SdkResult<Vec<ConnectorChildEntry>> {
+    let mut entries = Vec::with_capacity(databases.len());
+    for db in databases {
+        if config.validate_database_access(&db, "database").is_err() {
+            continue;
+        }
+        let opaque_key = ClickHouseDatabaseKey {
+            database: db.clone(),
+        }
+        .to_opaque_key()?;
+        entries.push(ConnectorChildEntry {
+            kind: ConnectorChildKind::Database,
+            has_children_hint: ConnectorHasChildrenHint::True,
+            item_count_hint: None,
+            size_bytes: None,
+            opaque_key,
+            display_name: db,
+        });
+    }
+    Ok(entries)
+}
+
+/// Builds table-level [`ConnectorChildEntry`] items for `ClickHouse` `list_children`.
+pub fn build_table_child_entries(
+    config: &ClickHouseConfig,
+    tables: Vec<DiscoveredTable>,
+    filter: &PathGlobFilter,
+) -> SdkResult<Vec<ConnectorChildEntry>> {
+    let mut entries = Vec::with_capacity(tables.len());
+    for table in tables {
+        if config
+            .validate_database_access(&table.database, "database")
+            .is_err()
+        {
+            continue;
+        }
+        let qualified = format!("{}.{}", table.database, table.table);
+        if !filter.is_allowed(&qualified) {
+            continue;
+        }
+        let opaque_key = ClickHouseTableKey {
+            database: table.database,
+            table: table.table.clone(),
+        }
+        .to_opaque_key()?;
+        entries.push(ConnectorChildEntry {
+            kind: ConnectorChildKind::Table,
+            has_children_hint: ConnectorHasChildrenHint::False,
+            item_count_hint: None,
+            size_bytes: table.total_bytes,
+            opaque_key,
+            display_name: table.table,
+        });
+    }
+    Ok(entries)
+}
+
+/// Filters and deduplicates discovered `ClickHouse` tables against config scope, glob `filter`, and `selection`.
+#[must_use]
+pub fn filter_discovered_tables(
+    config: &ClickHouseConfig,
+    tables: Vec<DiscoveredTable>,
+    filter: &PathGlobFilter,
+    selection: Option<&ClickHouseRootSelection>,
+) -> Vec<DiscoveredTable> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(tables.len());
+    for table in tables {
+        if config
+            .validate_database_access(&table.database, "database")
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(sel) = selection
+            && !sel.matches(&table.database, &table.table)
+        {
+            continue;
+        }
+        let qualified = format!("{}.{}", table.database, table.table);
+        if !filter.is_allowed(&qualified) {
+            continue;
+        }
+        if seen.insert((table.database.clone(), table.table.clone())) {
+            out.push(table);
+        }
+    }
+    out
+}
+
+const PLUGIN_ABI_FLAGS: u32 = ADS_ABI_MINOR_V1_5;
+
 ads_plugin_sdk::export_native_plugin!(
     kind: connector,
     plugin: ClickHouseConnector,
     id: "ads-connector-clickhouse",
     version: env!("CARGO_PKG_VERSION"),
-    flags: ADS_ABI_MINOR_V1_4,
+    flags: PLUGIN_ABI_FLAGS,
 );
 
 #[cfg(test)]
@@ -829,10 +1012,13 @@ mod tests {
         };
 
         let caps = plugin.capabilities();
+        assert_eq!(PLUGIN_ABI_FLAGS, ADS_ABI_MINOR_V1_5);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_RECORD_STREAM, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_CURSOR_RESUME, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_TEST_CONNECTION, 0);
         assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_LIST_CHILDREN, 0);
+        assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_MULTI_ROOT, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_WRITE_BACK, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_BYTE_READ, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_RANDOM_ACCESS, 0);
@@ -911,8 +1097,11 @@ mod tests {
         assert_eq!(detail, "connected (ClickHouse): 24.8.1.1");
 
         // discover / discover_v2 filtering via ClickHouseConnector::discover_filtered_tables
+        let base_filter =
+            PathGlobFilter::compile(&plugin.config.include_tables, &plugin.config.exclude_tables)
+                .expect("base filter");
         let discovered = plugin
-            .discover_filtered_tables(None, None, || false)
+            .discover_filtered_tables(&base_filter, None, || false)
             .expect("discover_filtered_tables");
         let names: Vec<String> = discovered
             .iter()
@@ -921,8 +1110,18 @@ mod tests {
         assert_eq!(names, vec![String::from("analytics.users")]);
 
         // discover_v2 extra exclude_globs_json filters out analytics.users as well
+        let v2_ctx = ConnectorDiscoverContext {
+            max_file_size_bytes: 0,
+            include_globs_json: Some(r#"["analytics.*"]"#),
+            exclude_globs_json: Some(r#"["*.users"]"#),
+            read_plan_kind: 0,
+            selected_roots: Vec::new(),
+        };
+        let (v2_filter, v2_sel) = plugin
+            .prepare_discover_v2(&v2_ctx, || false)
+            .expect("prepare_discover_v2");
         let discovered_empty = plugin
-            .discover_filtered_tables(Some(r#"["analytics.*"]"#), Some(r#"["*.users"]"#), || false)
+            .discover_filtered_tables(&v2_filter, v2_sel.as_ref(), || false)
             .expect("discover_filtered_tables v2");
         assert_eq!(discovered_empty.len(), 0);
 

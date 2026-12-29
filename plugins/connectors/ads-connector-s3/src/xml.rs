@@ -29,6 +29,8 @@ pub struct S3ListEntry {
 pub struct ListObjectsPage {
     /// Discovered object entries on this page.
     pub contents: Vec<S3ListEntry>,
+    /// Grouped common prefixes returned when `delimiter` is set (e.g. `"corp/hr/2026/"`).
+    pub common_prefixes: Vec<String>,
     /// Whether additional pages exist.
     pub is_truncated: bool,
     /// Continuation token for the next page, if any.
@@ -58,6 +60,7 @@ pub fn parse_list_objects_v2(xml: &str) -> SdkResult<ListObjectsPage> {
 
     let mut page = ListObjectsPage::default();
     let mut in_contents = false;
+    let mut in_common_prefixes = false;
     let mut current_tag: Option<String> = None;
     let mut current_text = String::new();
 
@@ -81,6 +84,8 @@ pub fn parse_list_objects_v2(xml: &str) -> SdkResult<ListObjectsPage> {
                     cur_size = None;
                     cur_etag = None;
                     cur_last_modified = None;
+                } else if local == "CommonPrefixes" {
+                    in_common_prefixes = true;
                 } else {
                     current_tag = Some(local);
                     current_text.clear();
@@ -113,7 +118,8 @@ pub fn parse_list_objects_v2(xml: &str) -> SdkResult<ListObjectsPage> {
                 let local = local_name(e.name().as_ref());
                 if local == "Contents" {
                     if let Some(key) = cur_key.take() {
-                        if page.contents.len() >= MAX_LIST_PAGE_ENTRIES {
+                        if page.contents.len() + page.common_prefixes.len() >= MAX_LIST_PAGE_ENTRIES
+                        {
                             return Err(SdkError::resource_limit(format!(
                                 "S3 ListObjectsV2 page exceeds MAX_LIST_PAGE_ENTRIES ({MAX_LIST_PAGE_ENTRIES})"
                             )));
@@ -126,6 +132,8 @@ pub fn parse_list_objects_v2(xml: &str) -> SdkResult<ListObjectsPage> {
                         });
                     }
                     in_contents = false;
+                } else if local == "CommonPrefixes" {
+                    in_common_prefixes = false;
                 } else if current_tag.as_deref() == Some(local.as_str()) {
                     let text = std::mem::take(&mut current_text);
                     if in_contents {
@@ -152,6 +160,17 @@ pub fn parse_list_objects_v2(xml: &str) -> SdkResult<ListObjectsPage> {
                                 }
                             }
                             _ => {}
+                        }
+                    } else if in_common_prefixes {
+                        if local == "Prefix" && !text.is_empty() {
+                            if page.contents.len() + page.common_prefixes.len()
+                                >= MAX_LIST_PAGE_ENTRIES
+                            {
+                                return Err(SdkError::resource_limit(format!(
+                                    "S3 ListObjectsV2 page exceeds MAX_LIST_PAGE_ENTRIES ({MAX_LIST_PAGE_ENTRIES})"
+                                )));
+                            }
+                            page.common_prefixes.push(text);
                         }
                     } else {
                         match local.as_str() {
@@ -336,5 +355,73 @@ mod tests {
         let parsed = parse_s3_error_xml(xml);
         assert_eq!(parsed.code.as_deref(), Some("NotImplemented"));
         assert_eq!(parsed.message.as_deref(), Some("If-Match & 'cond'"));
+    }
+
+    #[test]
+    fn parses_common_prefixes_without_confusing_root_prefix() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>my-bucket</Name>
+  <Prefix>corp/hr/</Prefix>
+  <Delimiter>/</Delimiter>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>corp/hr/readme.txt</Key>
+    <Size>12</Size>
+  </Contents>
+  <CommonPrefixes>
+    <Prefix>corp/hr/2026 &amp; Q1/</Prefix>
+  </CommonPrefixes>
+  <CommonPrefixes>
+    <Prefix>corp/hr/archive/</Prefix>
+  </CommonPrefixes>
+</ListBucketResult>"#;
+
+        let page = parse_list_objects_v2(xml).expect("parse delimited");
+        assert!(!page.is_truncated);
+        assert_eq!(page.contents.len(), 1);
+        assert_eq!(page.contents[0].key, "corp/hr/readme.txt");
+        assert_eq!(
+            page.common_prefixes,
+            vec!["corp/hr/2026 & Q1/", "corp/hr/archive/"]
+        );
+    }
+
+    #[test]
+    fn enforces_combined_entry_limit_for_contents_and_common_prefixes() {
+        use std::fmt::Write as _;
+        let mut xml = String::from("<ListBucketResult>");
+        let half = MAX_LIST_PAGE_ENTRIES / 2;
+        for i in 0..half {
+            let _ = write!(
+                xml,
+                "<Contents><Key>k{i}.txt</Key><Size>1</Size></Contents>"
+            );
+        }
+        for i in 0..=(MAX_LIST_PAGE_ENTRIES - half) {
+            let _ = write!(
+                xml,
+                "<CommonPrefixes><Prefix>p{i}/</Prefix></CommonPrefixes>"
+            );
+        }
+        xml.push_str("</ListBucketResult>");
+        let err = parse_list_objects_v2(&xml).expect_err("must enforce MAX_LIST_PAGE_ENTRIES");
+        assert_eq!(err.status(), ads_plugin_sdk::error::ADS_ERR_RESOURCE_LIMIT);
+    }
+
+    #[test]
+    fn parses_multiple_prefixes_inside_single_common_prefixes_block() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>my-bucket</Name>
+  <IsTruncated>false</IsTruncated>
+  <CommonPrefixes>
+    <Prefix>corp/hr/2025/</Prefix>
+    <Prefix>corp/hr/2026/</Prefix>
+  </CommonPrefixes>
+</ListBucketResult>"#;
+
+        let page = parse_list_objects_v2(xml).expect("parse multiple prefixes");
+        assert_eq!(page.common_prefixes, vec!["corp/hr/2025/", "corp/hr/2026/"]);
     }
 }
