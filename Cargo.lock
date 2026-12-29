@@ -642,6 +642,7 @@ name = "ads-store"
 version = "0.1.0"
 dependencies = [
  "ads-mem",
+ "ads-reveal",
  "ads-sink",
  "ads-types",
  "arc-swap",
