@@ -23,6 +23,7 @@ jobs:
   resolve-angryscan:
     name: Resolve angryscan core ref
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       ref: ${{ steps.resolve.outputs.ref }}
     steps:
@@ -30,6 +31,7 @@ jobs:
         id: resolve
         shell: bash
         env:
+          GIT_TERMINAL_PROMPT: "0"
           REPO_URL: "https://github.com/angryscan/angryscan.git"
           HEAD_REF: ${{ github.head_ref }}
           IS_SAME_REPO_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
@@ -38,24 +40,35 @@ jobs:
           REF="main"
           SHA=""
 
+          resolve_exact_head() {
+            local target="$1"
+            local ls_out s r
+            ls_out="$(git ls-remote --heads "$REPO_URL" -- "$target")"
+            while IFS=$'\t' read -r s r; do
+              if [[ "$r" == "$target" ]]; then
+                printf '%s\n' "$s"
+                return 0
+              fi
+            done <<< "$ls_out"
+            return 0
+          }
+
           if [[ "$IS_SAME_REPO_PR" == "true" && -n "$HEAD_REF" && "$HEAD_REF" != "main" ]]; then
-            SHA="$(git ls-remote --heads "$REPO_URL" -- "refs/heads/$HEAD_REF" \
-              | awk -v t="refs/heads/$HEAD_REF" '$2 == t { print $1; exit }')"
+            SHA="$(resolve_exact_head "refs/heads/$HEAD_REF")"
             if [[ -n "$SHA" ]]; then
               REF="$HEAD_REF"
             fi
           fi
 
           if [[ -z "$SHA" ]]; then
-            SHA="$(git ls-remote --heads "$REPO_URL" -- refs/heads/main \
-              | awk '$2 == "refs/heads/main" { print $1; exit }')"
+            SHA="$(resolve_exact_head "refs/heads/main")"
             if [[ -z "$SHA" ]]; then
               echo "::error::Failed to resolve refs/heads/main on $REPO_URL"
               exit 1
             fi
           fi
 
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          printf 'ref=%s\n' "$REF" >> "$GITHUB_OUTPUT"
           SHORT_SHA="${SHA:0:12}"
 
           {
