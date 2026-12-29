@@ -57,6 +57,23 @@ pub struct SmbDirEntry {
     pub is_reparse_point: bool,
 }
 
+/// Entry metadata returned by [`SmbBackend::stat_entry`] without following reparse points.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SmbEntryStat {
+    /// File size in bytes (`0` for directories).
+    pub size_bytes: u64,
+    /// Last modification timestamp in nanoseconds since Unix epoch.
+    pub mtime_ns: Option<i64>,
+    /// Stable SMB file ID (`index_number` / `file_id`).
+    pub file_id: u64,
+    /// Whether this entry is a directory.
+    pub is_dir: bool,
+    /// Whether this entry has `FILE_ATTRIBUTE_REPARSE_POINT` set (symlink/junction/DFS).
+    pub is_reparse_point: bool,
+    /// Stable file identifier (`smb:...`).
+    pub etag_or_inode: Option<String>,
+}
+
 /// Boxed async future type alias for SMB backend traits.
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
@@ -188,6 +205,8 @@ pub(crate) trait SmbBackend: Send + Sync + fmt::Debug {
     ) -> BoxFuture<'a, SdkResult<(OpenedSmbMeta, Arc<dyn SmbOpenFile>)>>;
 
     fn stat<'a>(&'a self, rel_path: &'a str) -> BoxFuture<'a, SdkResult<OpenedSmbMeta>>;
+
+    fn stat_entry<'a>(&'a self, rel_path: &'a str) -> BoxFuture<'a, SdkResult<SmbEntryStat>>;
 
     fn write_new_file<'a>(
         &'a self,
@@ -564,6 +583,111 @@ impl SmbBackend for RealSmbBackend {
             let res = self.query_open_file_meta(&client, &file).await;
             let _ = file.close().await;
             res
+        })
+    }
+
+    fn stat_entry<'a>(&'a self, rel_path: &'a str) -> BoxFuture<'a, SdkResult<SmbEntryStat>> {
+        Box::pin(async move {
+            let client = self.get_or_connect_client().await?;
+            let unc = self.path_unc(rel_path)?;
+            let args = FileCreateArgs::make_open_existing(
+                FileAccessMask::new().with_file_read_attributes(true),
+            )
+            .with_options(CreateOptions::new().with_open_reparse_point(true))
+            .with_share_access(
+                ShareAccessFlags::new()
+                    .with_read(true)
+                    .with_write(true)
+                    .with_delete(true),
+            );
+
+            let resource = match client.create_file(&unc, &args).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return Err(self
+                        .map_and_maybe_invalidate(&client, &e, "SMB stat_entry open failed")
+                        .await);
+                }
+            };
+
+            match resource {
+                Resource::Directory(dir) => {
+                    let basic: FileBasicInformation = match dir.query_info().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = dir.close().await;
+                            return Err(self
+                                .map_and_maybe_invalidate(
+                                    &client,
+                                    &e,
+                                    "SMB stat_entry directory FileBasicInformation failed",
+                                )
+                                .await);
+                        }
+                    };
+                    let internal: Option<FileInternalInformation> = dir.query_info().await.ok();
+                    let _ = dir.close().await;
+                    Ok(SmbEntryStat {
+                        size_bytes: 0,
+                        mtime_ns: filetime_to_unix_ns(*basic.last_write_time),
+                        file_id: internal.map_or(0, |i| i.index_number),
+                        is_dir: true,
+                        is_reparse_point: basic.file_attributes.reparse_point(),
+                        etag_or_inode: None,
+                    })
+                }
+                Resource::File(file) => {
+                    let basic: FileBasicInformation = match file.query_info().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = file.close().await;
+                            return Err(self
+                                .map_and_maybe_invalidate(
+                                    &client,
+                                    &e,
+                                    "SMB stat_entry FileBasicInformation failed",
+                                )
+                                .await);
+                        }
+                    };
+                    let standard: FileStandardInformation = match file.query_info().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = file.close().await;
+                            return Err(self
+                                .map_and_maybe_invalidate(
+                                    &client,
+                                    &e,
+                                    "SMB stat_entry FileStandardInformation failed",
+                                )
+                                .await);
+                        }
+                    };
+                    let internal: Option<FileInternalInformation> = file.query_info().await.ok();
+                    let _ = file.close().await;
+                    let mtime_ns = filetime_to_unix_ns(*basic.last_write_time);
+                    let file_id = internal.map_or(0, |i| i.index_number);
+                    let etag = format_smb_etag(
+                        (file_id != 0).then_some(file_id),
+                        standard.end_of_file,
+                        mtime_ns,
+                    );
+                    Ok(SmbEntryStat {
+                        size_bytes: standard.end_of_file,
+                        mtime_ns,
+                        file_id,
+                        is_dir: basic.file_attributes.directory(),
+                        is_reparse_point: basic.file_attributes.reparse_point(),
+                        etag_or_inode: Some(etag),
+                    })
+                }
+                Resource::Pipe(pipe) => {
+                    let _ = pipe.close().await;
+                    Err(SdkError::invalid_argument(
+                        "SMB target path is not a file or directory",
+                    ))
+                }
+            }
         })
     }
 

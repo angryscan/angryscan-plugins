@@ -185,7 +185,7 @@ impl S3Client {
         })
     }
 
-    /// Executes a signed `ListObjectsV2` request.
+    /// Executes a signed `ListObjectsV2` request without a delimiter.
     pub async fn list_objects_v2<C: Fn() -> bool>(
         &self,
         prefix: Option<&str>,
@@ -193,7 +193,25 @@ impl S3Client {
         max_keys: Option<u32>,
         check_cancelled: C,
     ) -> SdkResult<ListObjectsPage> {
+        self.list_objects_v2_delimited(prefix, None, continuation_token, max_keys, check_cancelled)
+            .await
+    }
+
+    /// Executes a signed `ListObjectsV2` request with an optional `delimiter` (e.g. `"/"`).
+    pub async fn list_objects_v2_delimited<C: Fn() -> bool>(
+        &self,
+        prefix: Option<&str>,
+        delimiter: Option<&str>,
+        continuation_token: Option<&str>,
+        max_keys: Option<u32>,
+        check_cancelled: C,
+    ) -> SdkResult<ListObjectsPage> {
         let mut query: Vec<(&str, String)> = vec![("list-type", String::from("2"))];
+        if let Some(d) = delimiter
+            && !d.is_empty()
+        {
+            query.push(("delimiter", d.to_owned()));
+        }
         if let Some(p) = prefix
             && !p.is_empty()
         {

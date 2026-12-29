@@ -20,8 +20,8 @@ use ads_plugin_sdk::traits::{
 };
 use ads_plugin_sdk::{
     ADS_ABI_MINOR_V1_4, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
-    ADS_CONNECTOR_CAP_TEST_CONNECTION, ConnectorCallCancel, ConnectorCancelToken, HostContext,
-    SdkError, SdkResult,
+    ADS_CONNECTOR_CAP_TEST_CONNECTION, ConnectorCallCancel, ConnectorCancelToken,
+    ConnectorListPage, ConnectorListRequest, HostContext, SdkError, SdkResult,
 };
 use reqwest::Response;
 use tokio::sync::Mutex;
@@ -132,7 +132,7 @@ impl ConnectorPlugin for HttpConnector {
     }
 
     fn discover(&self, callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
-        self.discover_objects_with_sink(0, None, None, callbacks)
+        self.discover_objects_with_roots_sink(0, None, None, &[], callbacks)
     }
 
     fn discover_v2(
@@ -141,12 +141,24 @@ impl ConnectorPlugin for HttpConnector {
         ctx: &ConnectorDiscoverContext<'_>,
         callbacks: &mut DiscoverCallbacks<'_>,
     ) -> SdkResult<()> {
-        self.discover_objects_with_sink(
+        self.discover_objects_with_roots_sink(
             ctx.max_file_size_bytes,
             ctx.include_globs_json,
             ctx.exclude_globs_json,
+            &ctx.selected_roots,
             callbacks,
         )
+    }
+
+    fn list_children(
+        &self,
+        _host: &HostContext<'_>,
+        _req: &ConnectorListRequest<'_>,
+        _cancel: &ConnectorCallCancel<'_>,
+    ) -> SdkResult<ConnectorListPage> {
+        Err(SdkError::unsupported(
+            "HTTP connector does not support list_children",
+        ))
     }
 
     fn open_object(
@@ -358,6 +370,7 @@ impl HttpConnector {
         Ok(format!("connected (HTTP): {}", format_safe_url(&effective)))
     }
 
+    #[cfg(test)]
     fn discover_objects_with_sink<S: DiscoverSink>(
         &self,
         ctx_max_file_size: u64,
@@ -365,6 +378,29 @@ impl HttpConnector {
         exclude_globs_json: Option<&str>,
         sink: &mut S,
     ) -> SdkResult<()> {
+        self.discover_objects_with_roots_sink(
+            ctx_max_file_size,
+            include_globs_json,
+            exclude_globs_json,
+            &[],
+            sink,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn discover_objects_with_roots_sink<S: DiscoverSink>(
+        &self,
+        ctx_max_file_size: u64,
+        include_globs_json: Option<&str>,
+        exclude_globs_json: Option<&str>,
+        selected_roots: &[String],
+        sink: &mut S,
+    ) -> SdkResult<()> {
+        if !selected_roots.is_empty() {
+            return Err(SdkError::unsupported(
+                "HTTP connector does not support selected_roots",
+            ));
+        }
         let filter = compile_glob_filter(
             &self.config.include_globs,
             &self.config.exclude_globs,
@@ -612,7 +648,8 @@ mod tests {
 
     use ads_plugin::{ConfigSchema, PluginLocales, PluginManifest};
     use ads_plugin_sdk::{
-        ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_RECORD_STREAM,
+        ADS_CONNECTOR_CAP_CURSOR_RESUME, ADS_CONNECTOR_CAP_LIST_CHILDREN,
+        ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RECORD_STREAM,
         ADS_CONNECTOR_CAP_WRITE_BACK,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -832,7 +869,53 @@ mod tests {
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_WRITE_BACK, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_RECORD_STREAM, 0);
         assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_CURSOR_RESUME, 0);
+        assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_LIST_CHILDREN, 0);
+        assert_eq!(caps.cap_flags & ADS_CONNECTOR_CAP_MULTI_ROOT, 0);
         assert_eq!(caps.uri_schemes, vec!["http", "https"]);
+    }
+
+    #[test]
+    fn list_children_returns_unsupported() {
+        let plugin = make_plugin(&serde_json::json!({
+            "seed_urls": ["http://127.0.0.1:8080/index.html"]
+        }));
+        let host = HostContext::empty();
+        let cancel = ConnectorCallCancel::none();
+        let req = ConnectorListRequest {
+            parent_key: None,
+            prefix_filter: None,
+            cursor: None,
+            page_size: 0,
+        };
+        let err = plugin
+            .list_children(&host, &req, &cancel)
+            .expect_err("HTTP connector must not support list_children");
+        assert_eq!(err.status(), ads_plugin_sdk::error::ADS_ERR_UNSUPPORTED);
+    }
+
+    #[test]
+    fn discover_v2_rejects_non_empty_selected_roots_without_network() {
+        let srv_rt =
+            PluginTokioRuntime::new("http-mock-roots", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_http(&srv_rt, |_req| {
+            MockResp::html(200, "should never be requested")
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "seed_urls": [format!("http://127.0.0.1:{port}/index.html")]
+        }));
+        let mut sink = UriSink::default();
+        let roots = vec![String::from("docs")];
+        let err = plugin
+            .discover_objects_with_roots_sink(0, None, None, &roots, &mut sink)
+            .expect_err("HTTP connector must reject selected_roots");
+        assert_eq!(err.status(), ads_plugin_sdk::error::ADS_ERR_UNSUPPORTED);
+        assert_eq!(sink.uris, Vec::<String>::new());
+        assert!(
+            recorded.lock().expect("lock").is_empty(),
+            "must not issue any HTTP requests when selected_roots is non-empty"
+        );
+        drop(srv_rt);
     }
 
     #[test]
