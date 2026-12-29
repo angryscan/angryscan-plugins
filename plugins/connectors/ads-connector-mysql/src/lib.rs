@@ -260,6 +260,14 @@ impl ConnectorPlugin for MySqlConnector {
         out_buf: &mut MutableSlice<'_>,
     ) -> SdkResult<()> {
         let target = parse_reveal_segments(segments_json, None)?;
+        if let Some(ref db) = target.schema
+            && db != &self.config.database
+        {
+            return Err(SdkError::invalid_argument(format!(
+                "reveal target database '{db}' does not match configured database '{}'",
+                self.config.database
+            )));
+        }
         let cfg = self.config.clone();
         let value = self.runtime.block_on(fetch_reveal_value(
             &cfg,
@@ -842,6 +850,34 @@ mod tests {
                 &mut limiter,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn fetch_locator_slice_rejects_mismatched_database_before_network() {
+        let cfg = MySqlConfig::from_json(
+            br#"{"host":"127.0.0.1","port":1,"database":"shop","username":"ro"}"#,
+        )
+        .expect("cfg");
+        let plugin = MySqlConnector {
+            config: cfg,
+            runtime: Arc::new(
+                PluginTokioRuntime::new("mysql-reveal-test", DEFAULT_WORKER_THREADS).expect("rt"),
+            ),
+        };
+        let segments = br#"[
+            {"kind":"table","value":"other_db.orders"},
+            {"kind":"column","value":"email"},
+            {"kind":"row","value":"id=1"}
+        ]"#;
+        let mut out_buf = [std::mem::MaybeUninit::uninit(); 64];
+        let mut slice = MutableSlice::new(&mut out_buf);
+        let err = plugin
+            .fetch_locator_slice("mysql://127.0.0.1:1/shop/orders", segments, &mut slice)
+            .expect_err("mismatched database in reveal segments must be rejected");
+        assert_eq!(
+            err.status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
         );
     }
 

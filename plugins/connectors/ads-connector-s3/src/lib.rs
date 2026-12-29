@@ -618,8 +618,9 @@ impl S3Connector {
                 .map(|root_norm| {
                     let query_prefix = if root_norm.is_empty() {
                         cfg_query_prefix.clone()
-                    } else if has_with_slash.contains(&root_norm)
-                        && !has_without_slash.contains(&root_norm)
+                    } else if (has_with_slash.contains(&root_norm)
+                        && !has_without_slash.contains(&root_norm))
+                        || (root_norm == norm_cfg_prefix && self.config.prefix.ends_with('/'))
                     {
                         format!("{root_norm}/")
                     } else {
@@ -664,6 +665,9 @@ impl S3Connector {
                         continue;
                     }
                     if !norm_cfg_prefix.is_empty() {
+                        if entry.key.starts_with('/') {
+                            continue;
+                        }
                         let norm_entry_key = normalize_relative_path(&entry.key);
                         if !is_within_path_prefix(&norm_cfg_prefix, &norm_entry_key, false) {
                             continue;

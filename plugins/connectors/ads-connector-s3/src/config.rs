@@ -324,6 +324,11 @@ impl S3Config {
         if !self.prefix.is_empty() {
             let norm_prefix = normalize_relative_path(&self.prefix);
             if !norm_prefix.is_empty() {
+                if key.starts_with('/') {
+                    return Err(SdkError::permission_denied(
+                        "S3 key is outside configured prefix",
+                    ));
+                }
                 if !is_within_path_prefix(&norm_prefix, key, false) {
                     return Err(SdkError::permission_denied(
                         "S3 key is outside configured prefix",
@@ -615,6 +620,31 @@ mod tests {
             ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
         );
         assert_eq!(cfg.normalized_query_prefix(), "corp/hr/");
+
+        // Leading '/' in key or double-slash URI is rejected when prefix is non-empty
+        let cfg_corp = S3Config::from_json(
+            br#"{
+                "bucket": "corp-data",
+                "prefix": "corp/hr/",
+                "access_key_id": "ak",
+                "secret_access_key": "sk"
+            }"#,
+        )
+        .expect("cfg");
+        let err_leading_key = cfg_corp
+            .validate_key_within_prefix("/corp/hr/secret.txt")
+            .expect_err("leading slash key must be rejected when prefix is non-empty");
+        assert_eq!(
+            err_leading_key.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+        let err_leading_uri = cfg_corp
+            .resolve_uri_to_key("s3://corp-data//corp/hr/secret.txt")
+            .expect_err("double-slash URI must be rejected when prefix is non-empty");
+        assert_eq!(
+            err_leading_uri.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
     }
 
     #[test]

@@ -414,6 +414,7 @@ impl ClickHouseConfig {
             "/<database>/<table>",
             None,
         )?;
+        self.validate_database_access(&database, "uri")?;
         Ok(ClickHouseTableKey { database, table })
     }
 
@@ -596,6 +597,32 @@ mod tests {
         assert!(
             cfg.parse_table_uri("clickhouse://ch.example.com:8123/analytics/tbl%+1")
                 .is_err()
+        );
+
+        // System databases and databases outside configured `databases` allow-list are rejected.
+        for sys in ["system", "information_schema", "INFORMATION_SCHEMA"] {
+            assert_eq!(
+                cfg.parse_table_uri(&format!("clickhouse://ch.example.com:8123/{sys}/tables"))
+                    .expect_err("system database URI must be rejected")
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+            );
+        }
+        let scoped_cfg = ClickHouseConfig::from_json(
+            br#"{"host":"ch.example.com","port":8123,"username":"ro","databases":["analytics"]}"#,
+        )
+        .expect("scoped cfg");
+        assert!(
+            scoped_cfg
+                .parse_table_uri("clickhouse://ch.example.com:8123/analytics/events")
+                .is_ok()
+        );
+        assert_eq!(
+            scoped_cfg
+                .parse_table_uri("clickhouse://ch.example.com:8123/other_db/events")
+                .expect_err("database outside allow-list must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
         );
     }
 }

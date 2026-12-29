@@ -412,6 +412,48 @@ impl RealSmbBackend {
     }
 }
 
+/// Builds `FileCreateArgs` for `RealSmbBackend::list_dir`.
+///
+/// Requests `FILE_READ_ATTRIBUTES` in addition to `FileCreateArgs::make_list_dir()` so
+/// `query_info::<FileBasicInformation>()` succeeds on Windows SMB2/SMB3 and strict Samba shares,
+/// and sets `FILE_OPEN_REPARSE_POINT` to detect symlink/junction/DFS directories without traversing.
+fn build_list_dir_args() -> FileCreateArgs {
+    let base_args = FileCreateArgs::make_list_dir();
+    let dir_access = base_args.desired_access().with_file_read_attributes(true);
+    let dir_opts = base_args.options().with_open_reparse_point(true);
+    base_args
+        .with_desired_access(dir_access)
+        .with_options(dir_opts)
+}
+
+/// Builds `FileCreateArgs` for opening an existing regular file for read/stat/backup-source
+/// without traversing reparse points.
+fn build_open_read_no_reparse_args() -> FileCreateArgs {
+    let base_args = FileCreateArgs::make_open_existing(
+        FileAccessMask::new()
+            .with_generic_read(true)
+            .with_file_read_attributes(true),
+    );
+    let open_opts = base_args.options().with_open_reparse_point(true);
+    base_args.with_options(open_opts).with_share_access(
+        ShareAccessFlags::new()
+            .with_read(true)
+            .with_write(true)
+            .with_delete(true),
+    )
+}
+
+/// Builds `FileCreateArgs` for `RealSmbBackend::stat` without traversing reparse points.
+fn build_stat_args() -> FileCreateArgs {
+    build_open_read_no_reparse_args()
+}
+
+/// Builds `FileCreateArgs` for opening the source file in `RealSmbBackend::create_backup_new`
+/// without traversing reparse points.
+fn build_backup_source_args() -> FileCreateArgs {
+    build_open_read_no_reparse_args()
+}
+
 async fn close_resource(res: Resource) {
     match res {
         Resource::Directory(d) => {
@@ -455,9 +497,7 @@ impl SmbBackend for RealSmbBackend {
         Box::pin(async move {
             let client = self.get_or_connect_client().await?;
             let dir_unc = self.path_unc(rel_dir)?;
-            let base_args = FileCreateArgs::make_list_dir();
-            let dir_opts = base_args.options().with_open_reparse_point(true);
-            let dir_args = base_args.with_options(dir_opts);
+            let dir_args = build_list_dir_args();
             let resource = match client.create_file(&dir_unc, &dir_args).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -543,15 +583,7 @@ impl SmbBackend for RealSmbBackend {
         Box::pin(async move {
             let client = self.get_or_connect_client().await?;
             let file_unc = self.path_unc(rel_path)?;
-            let base_args =
-                FileCreateArgs::make_open_existing(FileAccessMask::new().with_generic_read(true));
-            let open_opts = base_args.options().with_open_reparse_point(true);
-            let args = base_args.with_options(open_opts).with_share_access(
-                ShareAccessFlags::new()
-                    .with_read(true)
-                    .with_write(true)
-                    .with_delete(true),
-            );
+            let args = build_open_read_no_reparse_args();
             let resource = match client.create_file(&file_unc, &args).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -610,14 +642,7 @@ impl SmbBackend for RealSmbBackend {
         Box::pin(async move {
             let client = self.get_or_connect_client().await?;
             let file_unc = self.path_unc(rel_path)?;
-            let args =
-                FileCreateArgs::make_open_existing(FileAccessMask::new().with_generic_read(true))
-                    .with_share_access(
-                        ShareAccessFlags::new()
-                            .with_read(true)
-                            .with_write(true)
-                            .with_delete(true),
-                    );
+            let args = build_stat_args();
             let resource = match client.create_file(&file_unc, &args).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -632,7 +657,28 @@ impl SmbBackend for RealSmbBackend {
                     "SMB target path is not a regular file",
                 ));
             };
-            let res = self.query_open_file_meta(&client, &file).await;
+            let basic: FileBasicInformation = match file.query_info().await {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = file.close().await;
+                    return Err(self
+                        .map_and_maybe_invalidate(
+                            &client,
+                            &e,
+                            "SMB query FileBasicInformation failed",
+                        )
+                        .await);
+                }
+            };
+            if basic.file_attributes.reparse_point() {
+                let _ = file.close().await;
+                return Err(SdkError::permission_denied(
+                    "SMB file is a reparse point / symlink",
+                ));
+            }
+            let res = self
+                .query_open_file_meta_with_basic(&client, &file, &basic)
+                .await;
             let _ = file.close().await;
             res
         })
@@ -822,14 +868,7 @@ impl SmbBackend for RealSmbBackend {
             let src_unc = self.path_unc(src_rel_path)?;
             let bak_unc = self.path_unc(backup_rel_path)?;
 
-            let src_args =
-                FileCreateArgs::make_open_existing(FileAccessMask::new().with_generic_read(true))
-                    .with_share_access(
-                        ShareAccessFlags::new()
-                            .with_read(true)
-                            .with_write(true)
-                            .with_delete(true),
-                    );
+            let src_args = build_backup_source_args();
             let src_res = match client.create_file(&src_unc, &src_args).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -844,6 +883,25 @@ impl SmbBackend for RealSmbBackend {
                     "SMB backup source is not a file",
                 ));
             };
+            let src_basic: FileBasicInformation = match src_file.query_info().await {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = src_file.close().await;
+                    return Err(self
+                        .map_and_maybe_invalidate(
+                            &client,
+                            &e,
+                            "SMB query backup source FileBasicInformation failed",
+                        )
+                        .await);
+                }
+            };
+            if src_basic.file_attributes.reparse_point() {
+                let _ = src_file.close().await;
+                return Err(SdkError::permission_denied(
+                    "SMB backup source is a reparse point / symlink",
+                ));
+            }
 
             // Strictly CREATE_NEW (`make_create_new` sets `CreateDisposition::Create`):
             // fails with STATUS_OBJECT_NAME_COLLISION -> SdkError::already_exists if backup exists.
@@ -1124,6 +1182,23 @@ mod tests {
         });
         drop(cache);
         drop(rt);
+    }
+
+    #[test]
+    fn list_dir_and_file_open_args_request_read_attributes_and_open_reparse_point() {
+        let dir_args = build_list_dir_args();
+        assert!(dir_args.desired_access().file_read_attributes());
+        assert!(dir_args.options().open_reparse_point());
+
+        for args in [
+            build_open_read_no_reparse_args(),
+            build_stat_args(),
+            build_backup_source_args(),
+        ] {
+            assert!(args.desired_access().generic_read());
+            assert!(args.desired_access().file_read_attributes());
+            assert!(args.options().open_reparse_point());
+        }
     }
 
     #[test]

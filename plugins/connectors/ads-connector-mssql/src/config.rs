@@ -328,6 +328,7 @@ impl MssqlConfig {
             "/<database>/<schema>/<table>",
             Some(&self.database),
         )?;
+        self.validate_schema_allowed(&schema, "uri")?;
         Ok(MssqlTableKey { schema, table })
     }
 
@@ -508,6 +509,32 @@ mod tests {
                 schema: String::from("hr schema"),
                 table: String::from("emp#1/2"),
             }
+        );
+
+        // System schemas and schemas outside configured `schemas` allow-list are rejected.
+        for sys in ["sys", "INFORMATION_SCHEMA"] {
+            assert_eq!(
+                cfg.parse_table_uri(&format!("mssql://sql.local:1433/erp/{sys}/objects"))
+                    .expect_err("system schema URI must be rejected")
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+            );
+        }
+        let scoped_cfg = MssqlConfig::from_json(
+            br#"{"host":"sql.local","port":1433,"database":"erp","username":"ro","schemas":["hr"]}"#,
+        )
+        .expect("scoped cfg");
+        assert!(
+            scoped_cfg
+                .parse_table_uri("mssql://sql.local:1433/erp/hr/employees")
+                .is_ok()
+        );
+        assert_eq!(
+            scoped_cfg
+                .parse_table_uri("mssql://sql.local:1433/erp/dbo/employees")
+                .expect_err("schema outside allow-list must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
         );
     }
 

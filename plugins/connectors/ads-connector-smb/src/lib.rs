@@ -739,7 +739,7 @@ impl SmbConnector {
             ));
         }
 
-        // Step 1: Validate backup_uri capacity STRICTLY BEFORE any remote mutation!
+        // Step 1: Validate backup_uri capacity and base_path boundaries STRICTLY BEFORE any remote mutation!
         let backup_plan = if req.create_backup_copy {
             let ext = req.backup_ext.unwrap_or(DEFAULT_BACKUP_EXT);
             if ext.is_empty() || ext.chars().any(char::is_control) || ext.contains(['/', '\\', ':'])
@@ -749,6 +749,11 @@ impl SmbConnector {
                 ));
             }
             let backup_rel = normalize_share_rel_path(&format!("{rel_path}{ext}"))?;
+            if !self.config.is_within_base_path(&backup_rel) {
+                return Err(SdkError::permission_denied(
+                    "SMB write backup path is outside configured base_path",
+                ));
+            }
             let backup_uri_str = self.config.format_object_uri(&backup_rel);
             if backup_uri.capacity() < backup_uri_str.len() {
                 return Err(backup_uri.report_required_len(backup_uri_str.len()));
@@ -757,6 +762,28 @@ impl SmbConnector {
         } else {
             None
         };
+
+        let temp_rel = build_temp_sibling_path(&rel_path)?;
+        if !self.config.is_within_base_path(&temp_rel) {
+            return Err(SdkError::permission_denied(
+                "SMB write temp path is outside configured base_path",
+            ));
+        }
+
+        // Guard against reparse points (target or intermediate ancestors) and directory targets
+        // strictly before any stat / temp / backup / rename operations.
+        let target_stat =
+            self.stat_entry_no_reparse_ancestors(&rel_path, &|| reader.is_cancelled())?;
+        if target_stat.is_reparse_point {
+            return Err(SdkError::permission_denied(
+                "SMB write opaque_key traverses or points to a reparse point (symlink/junction/DFS)",
+            ));
+        }
+        if target_stat.is_dir {
+            return Err(SdkError::invalid_argument(
+                "SMB write target path is not a regular file",
+            ));
+        }
 
         // Step 2: Check source file preconditions (expected_mtime_ns / expected_size_bytes / expected_etag).
         if req.expected_mtime_ns.is_some()
@@ -777,7 +804,6 @@ impl SmbConnector {
         let (payload, digest) = read_and_hash_payload(reader, req.total_bytes, req.content_sha256)?;
 
         // Write payload into sibling temp file (<dir>/.ads-tmp-<rand>).
-        let temp_rel = build_temp_sibling_path(&rel_path)?;
         let write_temp_res = {
             let backend = Arc::clone(&self.backend);
             let tmp = temp_rel.clone();
@@ -1169,7 +1195,12 @@ mod tests {
                         etag_or_inode: None,
                     });
                 }
-                if st.dirs.keys().any(|k| k.to_lowercase() == lower) {
+                if st.dirs.keys().any(|k| k.to_lowercase() == lower)
+                    || st
+                        .files
+                        .keys()
+                        .any(|k| k.to_lowercase().starts_with(&format!("{lower}/")))
+                {
                     return Ok(SmbEntryStat {
                         size_bytes: 0,
                         mtime_ns: None,
@@ -2663,6 +2694,157 @@ mod tests {
         assert!(
             st.list_dir_calls.is_empty() && st.stat_entry_calls.is_empty(),
             "invalid/mismatched cursors must fail before any SMB backend call"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn write_object_rejects_reparse_file_reparse_ancestor_dir_and_backup_escape() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        {
+            let mut st = state.lock().expect("lock");
+            st.reparse_paths.insert(String::from("corp/hr/link.txt"));
+            st.reparse_paths.insert(String::from("corp/hr/linkdir"));
+            st.files.insert(
+                String::from("corp/hr/linkdir/target.txt"),
+                MockFile {
+                    data: b"old".to_vec(),
+                    mtime_ns: 100,
+                    file_id: 1,
+                    custom_etag: None,
+                },
+            );
+            st.dirs.insert(String::from("corp/hr/subdir"), Vec::new());
+            st.files.insert(
+                String::from("corp/hr"),
+                MockFile {
+                    data: b"edge".to_vec(),
+                    mtime_ns: 100,
+                    file_id: 2,
+                    custom_etag: None,
+                },
+            );
+        }
+
+        let plugin = make_mock_plugin_with_base(Arc::clone(&state), "corp/hr");
+        let payload = b"blocked";
+
+        // 1. Reparse-point file target -> PERMISSION_DENIED with 0 mutations
+        let req_reparse_file = ConnectorWriteRequest {
+            opaque_key: "corp/hr/link.txt",
+            total_bytes: payload.len() as u64,
+            expected_size_bytes: None,
+            expected_mtime_ns: None,
+            expected_etag: None,
+            content_sha256: None,
+            content_type: None,
+            create_backup_copy: false,
+            backup_ext: None,
+        };
+        let mut bbuf = [std::mem::MaybeUninit::uninit(); 128];
+        let mut bslice = MutableSlice::new(&mut bbuf);
+        let err = plugin
+            .write_object_with_reader(
+                &req_reparse_file,
+                &mut SliceReader {
+                    data: payload,
+                    pos: 0,
+                },
+                &mut bslice,
+            )
+            .expect_err("reparse file must be rejected");
+        assert_eq!(
+            err.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        // 2. Intermediate reparse-point directory ancestor -> PERMISSION_DENIED with 0 mutations
+        let req_reparse_ancestor = ConnectorWriteRequest {
+            opaque_key: "corp/hr/linkdir/target.txt",
+            ..req_reparse_file
+        };
+        let err = plugin
+            .write_object_with_reader(
+                &req_reparse_ancestor,
+                &mut SliceReader {
+                    data: payload,
+                    pos: 0,
+                },
+                &mut bslice,
+            )
+            .expect_err("reparse ancestor must be rejected");
+        assert_eq!(
+            err.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        // 3. Directory target -> INVALID_ARGUMENT with 0 mutations
+        let req_dir = ConnectorWriteRequest {
+            opaque_key: "corp/hr/subdir",
+            ..req_reparse_file
+        };
+        let err = plugin
+            .write_object_with_reader(
+                &req_dir,
+                &mut SliceReader {
+                    data: payload,
+                    pos: 0,
+                },
+                &mut bslice,
+            )
+            .expect_err("directory target must be rejected");
+        assert_eq!(
+            err.status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+
+        // 4. backup_rel escaping base_path (opaque_key == base_path -> "corp/hr.ads.bak") -> PERMISSION_DENIED
+        let req_backup_escape = ConnectorWriteRequest {
+            opaque_key: "corp/hr",
+            create_backup_copy: true,
+            backup_ext: Some(".ads.bak"),
+            ..req_reparse_file
+        };
+        let err = plugin
+            .write_object_with_reader(
+                &req_backup_escape,
+                &mut SliceReader {
+                    data: payload,
+                    pos: 0,
+                },
+                &mut bslice,
+            )
+            .expect_err("backup_rel outside base_path must be rejected");
+        assert_eq!(
+            err.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        // 5. temp_rel escaping base_path (opaque_key == base_path -> "corp/.ads-tmp-...") -> PERMISSION_DENIED
+        let req_temp_escape = ConnectorWriteRequest {
+            opaque_key: "corp/hr",
+            create_backup_copy: false,
+            backup_ext: None,
+            ..req_reparse_file
+        };
+        let err = plugin
+            .write_object_with_reader(
+                &req_temp_escape,
+                &mut SliceReader {
+                    data: payload,
+                    pos: 0,
+                },
+                &mut bslice,
+            )
+            .expect_err("temp_rel outside base_path must be rejected");
+        assert_eq!(
+            err.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        assert!(
+            state.lock().expect("lock").mutations.is_empty(),
+            "rejected writes must perform 0 remote mutations"
         );
     }
 

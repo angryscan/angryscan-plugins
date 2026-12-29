@@ -352,6 +352,7 @@ impl PgConfig {
             "/<database>/<schema>/<table>",
             Some(&self.database),
         )?;
+        self.validate_schema_allowed(&schema, "uri")?;
         Ok(PgTableKey { schema, table })
     }
 
@@ -563,6 +564,32 @@ mod tests {
                 schema: String::from("my schema"),
                 table: String::from("tbl#1?x/y"),
             }
+        );
+
+        // System schemas and schemas outside configured `schemas` allow-list are rejected.
+        for sys in ["pg_catalog", "information_schema", "pg_toast_123"] {
+            assert_eq!(
+                cfg.parse_table_uri(&format!("postgres://db.example.com:5432/app/{sys}/t"))
+                    .expect_err("system schema URI must be rejected")
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+            );
+        }
+        let scoped_cfg = PgConfig::from_json(
+            br#"{"host":"db.example.com","port":5432,"database":"app","username":"ro","schemas":["hr"]}"#,
+        )
+        .expect("scoped cfg");
+        assert!(
+            scoped_cfg
+                .parse_table_uri("postgres://db.example.com:5432/app/hr/employees")
+                .is_ok()
+        );
+        assert_eq!(
+            scoped_cfg
+                .parse_table_uri("postgres://db.example.com:5432/app/finance/payroll")
+                .expect_err("schema outside allow-list must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
         );
     }
 }

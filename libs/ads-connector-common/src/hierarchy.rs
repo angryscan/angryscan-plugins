@@ -31,10 +31,13 @@ const FORBIDDEN_JSON_KEYS: &[&str] = &[
     "endpoint",
     "endpoints",
     "host",
+    "hostname",
     "hosts",
+    "port",
     "url",
     "urls",
     "base_url",
+    "seed_urls",
     "server",
     "auth",
     "username",
@@ -286,6 +289,11 @@ fn validate_json_map(
                 "{field_name} JSON key must not contain NUL, CR, or LF characters"
             )));
         }
+        if k.contains("://") {
+            return Err(SdkError::invalid_argument(format!(
+                "{field_name} JSON key must not contain a URI scheme"
+            )));
+        }
         let lower = k.to_ascii_lowercase();
         if FORBIDDEN_JSON_KEYS.contains(&lower.as_str()) {
             return Err(SdkError::invalid_argument(format!(
@@ -303,6 +311,11 @@ fn validate_json_value(value: &serde_json::Value, field_name: &str) -> SdkResult
             if contains_control_chars(s) {
                 return Err(SdkError::invalid_argument(format!(
                     "{field_name} JSON string value must not contain NUL, CR, or LF characters"
+                )));
+            }
+            if s.contains("://") {
+                return Err(SdkError::invalid_argument(format!(
+                    "{field_name} JSON string value must not contain a URI scheme"
                 )));
             }
             Ok(())
@@ -329,7 +342,7 @@ pub fn validate_path_key(key: &str, field_name: &str) -> SdkResult<()> {
     }
 
     let mut current = key.to_owned();
-    for _ in 0..MAX_PERCENT_DECODE_ITERATIONS {
+    for _ in 0..=MAX_PERCENT_DECODE_ITERATIONS {
         validate_path_key_iteration(&current, field_name)?;
         let (decoded, changed) = percent_decode_once(&current, field_name)?;
         if !changed {
@@ -347,6 +360,17 @@ fn validate_path_key_iteration(candidate: &str, field_name: &str) -> SdkResult<(
     if contains_control_chars(candidate) {
         return Err(SdkError::invalid_argument(format!(
             "{field_name} must not contain NUL, CR, or LF characters"
+        )));
+    }
+    let trimmed = candidate.trim();
+    if trimmed.starts_with('{')
+        && matches!(
+            serde_json::from_str::<serde_json::Value>(trimmed),
+            Ok(serde_json::Value::Object(_))
+        )
+    {
+        return Err(SdkError::invalid_argument(format!(
+            "{field_name} path key must not be a JSON object"
         )));
     }
     if candidate.contains('\\') {
@@ -1757,5 +1781,72 @@ mod tests {
         let err2 = validate_keyset_cursor(&validate_list_request(&wrong_parent).expect("validate"))
             .expect_err("must reject mismatched parent_key");
         assert_eq!(err2.kind(), Some(SdkErrorKind::CursorInvalid));
+    }
+
+    #[test]
+    fn validate_path_key_rejects_json_objects_and_enforces_exact_percent_decode_limit() {
+        for json_path in [
+            r#"{"host":"evil"}"#,
+            r#"{"schema":"a","schema":"b"}"#,
+            r#" {"schema":"public"} "#,
+            "%7B%22host%22%3A%22evil%22%7D",
+            "%257B%2522host%2522%253A%2522evil%2522%257D",
+        ] {
+            let err = validate_path_key(json_path, "parent_key").expect_err("JSON path must fail");
+            assert_eq!(
+                err.kind(),
+                Some(SdkErrorKind::InvalidArgument),
+                "wrong error kind for {json_path:?}"
+            );
+        }
+
+        // Non-JSON brace folder names still pass validate_path_key and validate_opaque_key
+        for valid_brace in ["{GUID}", "{1234-5678}/file.txt"] {
+            assert!(validate_path_key(valid_brace, "parent_key").is_ok());
+            assert!(validate_opaque_key(valid_brace, "parent_key").is_ok());
+        }
+
+        // 16 layers of percent-encoding are allowed; 17 layers are rejected (exact host parity)
+        let mut encoded_16 = String::from("a");
+        for _ in 0..MAX_PERCENT_DECODE_ITERATIONS {
+            if encoded_16 == "a" {
+                encoded_16 = String::from("%61");
+            } else {
+                encoded_16 = encoded_16.replace('%', "%25");
+            }
+        }
+        assert!(
+            validate_path_key(&encoded_16, "parent_key").is_ok(),
+            "16 layers of percent-encoding should be allowed"
+        );
+
+        let encoded_17 = encoded_16.replace('%', "%25");
+        let err_17 = validate_path_key(&encoded_17, "parent_key")
+            .expect_err("17 layers of percent-encoding must be rejected");
+        assert_eq!(err_17.kind(), Some(SdkErrorKind::InvalidArgument));
+    }
+
+    #[test]
+    fn validate_json_object_key_rejects_hostname_port_seed_urls_and_uri_schemes() {
+        for bad in [
+            r#"{"hostname":"evil.local"}"#,
+            r#"{"port":5432}"#,
+            r#"{"seed_urls":["https://evil.local"]}"#,
+            r#"{"schema":"https://evil.local/db"}"#,
+            r#"{"https://evil.local":"value"}"#,
+            r#"{"nested":{"table":"smb://evil/share"}}"#,
+            r#"{"items":["ok","s3://bucket/key"]}"#,
+        ] {
+            let err = validate_json_object_key(bad, "selected_roots")
+                .expect_err("forbidden JSON key or URI scheme must fail");
+            assert_eq!(
+                err.kind(),
+                Some(SdkErrorKind::InvalidArgument),
+                "wrong error kind for {bad:?}"
+            );
+            let err_opaque = validate_opaque_key(bad, "selected_roots")
+                .expect_err("forbidden JSON key or URI scheme must fail via validate_opaque_key");
+            assert_eq!(err_opaque.kind(), Some(SdkErrorKind::InvalidArgument));
+        }
     }
 }

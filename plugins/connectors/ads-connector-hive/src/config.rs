@@ -362,8 +362,14 @@ impl HiveConfig {
 
     /// Parses a `hive://` or `hive2://` table URI into a [`HiveTableKey`].
     pub fn parse_table_uri(&self, uri: &str) -> SdkResult<HiveTableKey> {
-        let [database, table] =
-            parse_table_uri(uri, "hive", &["hive", "hive2"], "/<database>/<table>", None)?;
+        let [database, table] = parse_table_uri(
+            uri,
+            "hive",
+            &["hive", "hive2"],
+            "/<database>/<table>",
+            Some(self.database.as_str()),
+        )?;
+        self.validate_database_access(&database, "uri")?;
         Ok(HiveTableKey { database, table })
     }
 
@@ -545,6 +551,12 @@ mod tests {
         assert!(
             cfg.parse_table_uri("hive2://hive.example.com:10000/dw/tbl%+1")
                 .is_err()
+        );
+        assert_eq!(
+            cfg.parse_table_uri("hive2://hive.example.com:10000/other_db/orders")
+                .expect_err("database outside configured database must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
         );
     }
 }

@@ -806,15 +806,21 @@ impl WebDavConnector {
             ));
         }
 
-        // Validate backup_uri capacity STRICTLY BEFORE any remote mutation (COPY / PUT).
+        // Validate backup_uri capacity and root_path boundaries STRICTLY BEFORE any remote mutation (COPY / PUT).
         let backup_plan = if req.create_backup_copy {
             let ext = req.backup_ext.unwrap_or(DEFAULT_BACKUP_EXT);
-            if ext.is_empty() || ext.chars().any(char::is_control) {
+            if ext.is_empty() || ext.chars().any(char::is_control) || ext.contains(['/', '\\', ':'])
+            {
                 return Err(SdkError::invalid_argument(
-                    "backup_ext must be non-empty and contain no control characters",
+                    "backup_ext must be non-empty and contain no path separators, ':', or control characters",
                 ));
             }
             let backup_rel = normalize_relative_path(&format!("{rel_path}{ext}"))?;
+            if !self.config.is_within_root_path(&backup_rel) {
+                return Err(SdkError::permission_denied(
+                    "WebDAV backup path is outside configured root_path",
+                ));
+            }
             let backup_uri_str = self.config.format_object_uri(&backup_rel);
             if backup_uri.capacity() < backup_uri_str.len() {
                 return Err(backup_uri.report_required_len(backup_uri_str.len()));
@@ -2291,6 +2297,74 @@ mod tests {
                 .status(),
             ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
         );
+    }
+
+    #[test]
+    fn write_object_rejects_bad_backup_ext_and_backup_path_escape_before_network() {
+        let srv_rt =
+            PluginTokioRuntime::new("dav-mock-backup-guard", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, recorded) = spawn_mock_webdav(&srv_rt, |_req| {
+            MockResp::text(500, "unexpected network call")
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": format!("http://127.0.0.1:{port}/dav"),
+            "root_path": "corp/hr"
+        }));
+
+        let payload = b"blocked";
+        let mut bbuf = [std::mem::MaybeUninit::uninit(); 128];
+        let mut bslice = MutableSlice::new(&mut bbuf);
+
+        // 1. backup_ext containing '/', '\\', or ':' -> INVALID_ARGUMENT with 0 HTTP requests
+        for bad_ext in ["/evil.bak", "\\evil.bak", ":evil.bak", "/../escape.bak"] {
+            let req = ConnectorWriteRequest {
+                opaque_key: "corp/hr/doc.txt",
+                total_bytes: payload.len() as u64,
+                expected_size_bytes: None,
+                expected_mtime_ns: None,
+                expected_etag: None,
+                content_sha256: None,
+                content_type: None,
+                create_backup_copy: true,
+                backup_ext: Some(bad_ext),
+            };
+            let err = plugin
+                .write_object_with_reader(&req, &mut slice_reader(payload), &mut bslice)
+                .expect_err("bad backup_ext must be rejected");
+            assert_eq!(
+                err.status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT,
+                "expected InvalidArgument for backup_ext={bad_ext:?}"
+            );
+        }
+
+        // 2. backup_rel escaping root_path (root_path = "corp/hr", opaque_key = "corp/hr",
+        //    backup_ext = ".ads.bak" -> "corp/hr.ads.bak") -> PERMISSION_DENIED with 0 HTTP requests
+        let req_escape = ConnectorWriteRequest {
+            opaque_key: "corp/hr",
+            total_bytes: payload.len() as u64,
+            expected_size_bytes: None,
+            expected_mtime_ns: None,
+            expected_etag: None,
+            content_sha256: None,
+            content_type: None,
+            create_backup_copy: true,
+            backup_ext: Some(".ads.bak"),
+        };
+        let err = plugin
+            .write_object_with_reader(&req_escape, &mut slice_reader(payload), &mut bslice)
+            .expect_err("backup_rel outside root_path must be rejected");
+        assert_eq!(
+            err.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        assert!(
+            recorded.lock().expect("lock").is_empty(),
+            "0 HTTP requests must be made for rejected backup_ext or backup_rel"
+        );
+        drop(srv_rt);
     }
 
     #[test]

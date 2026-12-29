@@ -332,6 +332,7 @@ impl MongoConfig {
             "/<database>/<collection>",
             None,
         )?;
+        self.validate_collection_access(&database, &collection, "uri")?;
         Ok(MongoCollectionKey {
             database,
             collection,
@@ -561,6 +562,38 @@ mod tests {
         assert!(
             cfg.parse_collection_uri("mongodb://mongo.example.com/app/customers%+1")
                 .is_err()
+        );
+
+        // System databases, system.* collections, and databases outside allow-list are rejected.
+        for sys_db in ["admin", "local", "config"] {
+            assert_eq!(
+                cfg.parse_collection_uri(&format!("mongodb://mongo.example.com/{sys_db}/users"))
+                    .expect_err("system database URI must be rejected")
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+            );
+        }
+        assert_eq!(
+            cfg.parse_collection_uri("mongodb://mongo.example.com/app/system.users")
+                .expect_err("system collection URI must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+        let scoped_cfg = MongoConfig::from_json(
+            br#"{"connection_uri":"mongodb://mongo.example.com:27017/","databases":["app"]}"#,
+        )
+        .expect("scoped cfg");
+        assert!(
+            scoped_cfg
+                .parse_collection_uri("mongodb://mongo.example.com:27017/app/customers")
+                .is_ok()
+        );
+        assert_eq!(
+            scoped_cfg
+                .parse_collection_uri("mongodb://mongo.example.com:27017/other_db/customers")
+                .expect_err("database outside allow-list must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
         );
     }
 }
