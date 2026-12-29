@@ -164,24 +164,47 @@ pub async fn fetch_server_version(
         .unwrap_or_else(|| String::from("unknown")))
 }
 
-/// Discovers user tables and views in the configured SQL Server database.
-pub async fn discover_tables(cfg: &MssqlConfig) -> SdkResult<Vec<DiscoveredTable>> {
-    let mut client = Box::pin(connect_read_only(cfg)).await?;
-    let rows = tokio::time::timeout(cfg.query_timeout, async {
-        let stream = client
-            .simple_query(
-                "SELECT CAST(TABLE_SCHEMA AS NVARCHAR(256)), CAST(TABLE_NAME AS NVARCHAR(256)) \
-                 FROM INFORMATION_SCHEMA.TABLES \
-                 WHERE TABLE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA') \
-                 ORDER BY TABLE_SCHEMA, TABLE_NAME",
-            )
-            .await?;
-        stream.into_first_result().await
-    })
-    .await
-    .map_err(|_| SdkError::io("mssql table discovery timed out"))?
-    .map_err(|err| map_mssql_error(cfg, "mssql table discovery failed", &err))?;
+/// Maximum number of schema parameters pushed down into SQL Server `IN (@P1, ...)`
+/// (stays safely below the 2100 RPC parameter limit).
+pub const MAX_MSSQL_SCHEMA_PUSHDOWN_PARAMS: usize = 2000;
 
+/// System catalog query listing non-system schemas containing tables/views (no `COUNT(*)`).
+pub const MSSQL_LIST_SCHEMAS_SQL: &str = "SELECT DISTINCT CAST(TABLE_SCHEMA AS NVARCHAR(256)) AS schema_name \
+     FROM INFORMATION_SCHEMA.TABLES \
+     WHERE TABLE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA') \
+     ORDER BY schema_name";
+
+/// Parameterized system catalog query listing tables/views in a single schema (`@P1`, no `COUNT(*)`).
+pub const MSSQL_LIST_TABLES_IN_SCHEMA_SQL: &str = "SELECT CAST(TABLE_SCHEMA AS NVARCHAR(256)), CAST(TABLE_NAME AS NVARCHAR(256)) \
+     FROM INFORMATION_SCHEMA.TABLES \
+     WHERE TABLE_SCHEMA = @P1 \
+     ORDER BY TABLE_NAME";
+
+/// Builds the parameterized system catalog query for discovering SQL Server tables/views.
+#[must_use]
+pub fn build_discover_tables_sql(schema_count: usize) -> String {
+    if schema_count == 0 {
+        return String::from(
+            "SELECT CAST(TABLE_SCHEMA AS NVARCHAR(256)), CAST(TABLE_NAME AS NVARCHAR(256)) \
+             FROM INFORMATION_SCHEMA.TABLES \
+             WHERE TABLE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA') \
+             ORDER BY TABLE_SCHEMA, TABLE_NAME",
+        );
+    }
+    let placeholders = (1..=schema_count)
+        .map(|i| format!("@P{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT CAST(TABLE_SCHEMA AS NVARCHAR(256)), CAST(TABLE_NAME AS NVARCHAR(256)) \
+         FROM INFORMATION_SCHEMA.TABLES \
+         WHERE TABLE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA') \
+           AND TABLE_SCHEMA IN ({placeholders}) \
+         ORDER BY TABLE_SCHEMA, TABLE_NAME"
+    )
+}
+
+fn parse_discovered_table_rows(rows: Vec<Row>) -> Vec<DiscoveredTable> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let schema = row.get::<&str, _>(0).unwrap_or_default().to_owned();
@@ -194,7 +217,91 @@ pub async fn discover_tables(cfg: &MssqlConfig) -> SdkResult<Vec<DiscoveredTable
             });
         }
     }
+    out
+}
+
+/// Lists non-system schemas containing tables/views in the configured SQL Server database.
+pub async fn list_schemas(cfg: &MssqlConfig) -> SdkResult<Vec<String>> {
+    let mut client = Box::pin(connect_read_only(cfg)).await?;
+    let rows = tokio::time::timeout(cfg.query_timeout, async {
+        let stream = client.simple_query(MSSQL_LIST_SCHEMAS_SQL).await?;
+        stream.into_first_result().await
+    })
+    .await
+    .map_err(|_| SdkError::io("mssql schema listing timed out"))?
+    .map_err(|err| map_mssql_error(cfg, "mssql schema listing failed", &err))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let schema = row.get::<&str, _>(0).unwrap_or_default().to_owned();
+        if !schema.is_empty() {
+            out.push(schema);
+        }
+    }
     Ok(out)
+}
+
+/// Lists tables and views in a single SQL Server schema using parameterized `@P1`.
+pub async fn list_tables_in_schema(
+    cfg: &MssqlConfig,
+    schema: &str,
+) -> SdkResult<Vec<DiscoveredTable>> {
+    let mut client = Box::pin(connect_read_only(cfg)).await?;
+    let rows = tokio::time::timeout(cfg.query_timeout, async {
+        let mut q = Query::new(MSSQL_LIST_TABLES_IN_SCHEMA_SQL);
+        q.bind(schema);
+        let stream = q.query(&mut client).await?;
+        stream.into_first_result().await
+    })
+    .await
+    .map_err(|_| SdkError::io("mssql schema table listing timed out"))?
+    .map_err(|err| map_mssql_error(cfg, "mssql schema table listing failed", &err))?;
+
+    Ok(parse_discovered_table_rows(rows))
+}
+
+/// Discovers user tables and views in the configured SQL Server database, optionally restricted
+/// to `schemas` via parameterized `TABLE_SCHEMA IN (@P1, ...)`.
+pub async fn discover_tables_in_schemas(
+    cfg: &MssqlConfig,
+    schemas: Option<&[String]>,
+) -> SdkResult<Vec<DiscoveredTable>> {
+    let mut client = Box::pin(connect_read_only(cfg)).await?;
+    let rows = match schemas {
+        Some(schema_list)
+            if !schema_list.is_empty() && schema_list.len() <= MAX_MSSQL_SCHEMA_PUSHDOWN_PARAMS =>
+        {
+            let sql = build_discover_tables_sql(schema_list.len());
+            tokio::time::timeout(cfg.query_timeout, async {
+                let mut q = Query::new(sql);
+                for schema in schema_list {
+                    q.bind(schema.as_str());
+                }
+                let stream = q.query(&mut client).await?;
+                stream.into_first_result().await
+            })
+            .await
+            .map_err(|_| SdkError::io("mssql table discovery timed out"))?
+            .map_err(|err| map_mssql_error(cfg, "mssql table discovery failed", &err))?
+        }
+        _ => {
+            let sql = build_discover_tables_sql(0);
+            tokio::time::timeout(cfg.query_timeout, async {
+                let stream = client.simple_query(sql).await?;
+                stream.into_first_result().await
+            })
+            .await
+            .map_err(|_| SdkError::io("mssql table discovery timed out"))?
+            .map_err(|err| map_mssql_error(cfg, "mssql table discovery failed", &err))?
+        }
+    };
+
+    Ok(parse_discovered_table_rows(rows))
+}
+
+/// Discovers user tables and views in the configured SQL Server database.
+pub async fn discover_tables(cfg: &MssqlConfig) -> SdkResult<Vec<DiscoveredTable>> {
+    discover_tables_in_schemas(cfg, None).await
 }
 
 /// Inspects columns and primary key metadata for a single SQL Server table.

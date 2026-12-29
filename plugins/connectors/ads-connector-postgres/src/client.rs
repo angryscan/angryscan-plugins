@@ -158,32 +158,130 @@ pub async fn connect_read_only(
     Ok((client, dialect, version))
 }
 
-/// Discovers user tables and views in the configured database.
-pub async fn discover_tables(cfg: &PgConfig) -> SdkResult<Vec<DiscoveredTable>> {
-    let (client, dialect, _version) = connect_read_only(cfg, false).await?;
+/// Maximum number of scalar schema parameters pushed down into Redshift `IN ($1, ...)`.
+pub const MAX_REDSHIFT_SCHEMA_PUSHDOWN_PARAMS: usize = 2000;
 
-    let sql = if dialect == ResolvedDialect::Postgres {
-        "SELECT t.table_schema, t.table_name, t.table_type, \
-                COALESCE(pg_catalog.pg_total_relation_size(c.oid), 0)::bigint AS est_bytes, \
-                c.relkind::text AS relkind \
-         FROM information_schema.tables t \
-         LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = t.table_schema \
-         LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name \
-         WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema') \
-           AND t.table_schema NOT LIKE 'pg_toast%' \
-         ORDER BY t.table_schema, t.table_name"
-    } else {
-        "SELECT table_schema, table_name, table_type, 0::bigint AS est_bytes, NULL::text AS relkind \
-         FROM information_schema.tables \
-         WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
-         ORDER BY table_schema, table_name"
-    };
+/// System catalog query listing all non-system schemas containing tables/views (no `COUNT(*)`).
+pub const PG_LIST_SCHEMAS_ALL_SQL: &str = "SELECT DISTINCT table_schema \
+     FROM information_schema.tables \
+     WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+       AND table_schema NOT LIKE 'pg_toast%' \
+     ORDER BY table_schema";
 
-    let rows = tokio::time::timeout(cfg.query_timeout, client.query(sql, &[]))
-        .await
-        .map_err(|_| SdkError::io("table discovery timed out"))?
-        .map_err(|err| map_pg_error(cfg, "table discovery query failed", &err))?;
+/// System catalog query listing non-system schemas filtered by `$1::text[]` on PostgreSQL (no `COUNT(*)`).
+pub const PG_LIST_SCHEMAS_FILTERED_SQL: &str = "SELECT DISTINCT table_schema \
+     FROM information_schema.tables \
+     WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+       AND table_schema NOT LIKE 'pg_toast%' \
+       AND table_schema::text = ANY($1::text[]) \
+     ORDER BY table_schema";
 
+fn pg_numbered_placeholders(count: usize) -> String {
+    (1..=count)
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Builds the parameterized system catalog query for listing schemas on PostgreSQL or Redshift.
+#[must_use]
+pub fn pg_list_schemas_sql(dialect: ResolvedDialect, schema_count: usize) -> String {
+    if schema_count == 0 {
+        return PG_LIST_SCHEMAS_ALL_SQL.to_owned();
+    }
+    match dialect {
+        ResolvedDialect::Postgres => PG_LIST_SCHEMAS_FILTERED_SQL.to_owned(),
+        ResolvedDialect::Redshift => {
+            if schema_count > MAX_REDSHIFT_SCHEMA_PUSHDOWN_PARAMS {
+                return PG_LIST_SCHEMAS_ALL_SQL.to_owned();
+            }
+            let placeholders = pg_numbered_placeholders(schema_count);
+            format!(
+                "SELECT DISTINCT table_schema \
+                 FROM information_schema.tables \
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+                   AND table_schema NOT LIKE 'pg_toast%' \
+                   AND table_schema IN ({placeholders}) \
+                 ORDER BY table_schema"
+            )
+        }
+    }
+}
+
+/// Builds the parameterized system catalog query for discovering tables/views on PostgreSQL or Redshift.
+#[must_use]
+pub fn pg_discover_tables_sql(dialect: ResolvedDialect, schema_count: usize) -> String {
+    match dialect {
+        ResolvedDialect::Postgres if schema_count == 0 => String::from(
+            "SELECT t.table_schema, t.table_name, t.table_type, \
+                    COALESCE(pg_catalog.pg_total_relation_size(c.oid), 0)::bigint AS est_bytes, \
+                    c.relkind::text AS relkind \
+             FROM information_schema.tables t \
+             LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = t.table_schema \
+             LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name \
+             WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema') \
+               AND t.table_schema NOT LIKE 'pg_toast%' \
+             ORDER BY t.table_schema, t.table_name",
+        ),
+        ResolvedDialect::Postgres => String::from(
+            "SELECT t.table_schema, t.table_name, t.table_type, \
+                    COALESCE(pg_catalog.pg_total_relation_size(c.oid), 0)::bigint AS est_bytes, \
+                    c.relkind::text AS relkind \
+             FROM information_schema.tables t \
+             LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = t.table_schema \
+             LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name \
+             WHERE t.table_schema NOT IN ('pg_catalog', 'information_schema') \
+               AND t.table_schema NOT LIKE 'pg_toast%' \
+               AND t.table_schema::text = ANY($1::text[]) \
+             ORDER BY t.table_schema, t.table_name",
+        ),
+        ResolvedDialect::Redshift
+            if schema_count == 0 || schema_count > MAX_REDSHIFT_SCHEMA_PUSHDOWN_PARAMS =>
+        {
+            String::from(
+                "SELECT table_schema, table_name, table_type, 0::bigint AS est_bytes, NULL::text AS relkind \
+                 FROM information_schema.tables \
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+                 ORDER BY table_schema, table_name",
+            )
+        }
+        ResolvedDialect::Redshift => {
+            let placeholders = pg_numbered_placeholders(schema_count);
+            format!(
+                "SELECT table_schema, table_name, table_type, 0::bigint AS est_bytes, NULL::text AS relkind \
+                 FROM information_schema.tables \
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+                   AND table_schema IN ({placeholders}) \
+                 ORDER BY table_schema, table_name"
+            )
+        }
+    }
+}
+
+/// Returns the parameterized system catalog query for listing tables in a single schema (`$1`).
+#[must_use]
+pub const fn pg_list_tables_in_schema_sql(dialect: ResolvedDialect) -> &'static str {
+    match dialect {
+        ResolvedDialect::Postgres => {
+            "SELECT t.table_schema, t.table_name, t.table_type, \
+                    COALESCE(pg_catalog.pg_total_relation_size(c.oid), 0)::bigint AS est_bytes, \
+                    c.relkind::text AS relkind \
+             FROM information_schema.tables t \
+             LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = t.table_schema \
+             LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name \
+             WHERE t.table_schema = $1 \
+             ORDER BY t.table_name"
+        }
+        ResolvedDialect::Redshift => {
+            "SELECT table_schema, table_name, table_type, 0::bigint AS est_bytes, NULL::text AS relkind \
+             FROM information_schema.tables \
+             WHERE table_schema = $1 \
+             ORDER BY table_name"
+        }
+    }
+}
+
+fn parse_discovered_table_rows(cfg: &PgConfig, rows: Vec<Row>) -> SdkResult<Vec<DiscoveredTable>> {
     let mut tables = Vec::with_capacity(rows.len());
     for row in rows {
         let schema: String = row
@@ -208,6 +306,129 @@ pub async fn discover_tables(cfg: &PgConfig) -> SdkResult<Vec<DiscoveredTable>> 
         });
     }
     Ok(tables)
+}
+
+/// Lists non-system schemas containing tables/views (pushing down `cfg.schemas` when non-empty).
+pub async fn list_schemas(cfg: &PgConfig) -> SdkResult<Vec<String>> {
+    let (client, dialect, _version) = connect_read_only(cfg, false).await?;
+
+    let rows = if cfg.schemas.is_empty() {
+        tokio::time::timeout(
+            cfg.query_timeout,
+            client.query(PG_LIST_SCHEMAS_ALL_SQL, &[]),
+        )
+        .await
+        .map_err(|_| SdkError::io("schema listing timed out"))?
+        .map_err(|err| map_pg_error(cfg, "schema listing query failed", &err))?
+    } else {
+        let sql = pg_list_schemas_sql(dialect, cfg.schemas.len());
+        match dialect {
+            ResolvedDialect::Postgres => {
+                let schemas: &[String] = &cfg.schemas;
+                tokio::time::timeout(cfg.query_timeout, client.query(&sql, &[&schemas]))
+                    .await
+                    .map_err(|_| SdkError::io("schema listing timed out"))?
+                    .map_err(|err| map_pg_error(cfg, "schema listing query failed", &err))?
+            }
+            ResolvedDialect::Redshift
+                if cfg.schemas.len() <= MAX_REDSHIFT_SCHEMA_PUSHDOWN_PARAMS =>
+            {
+                let param_refs: Vec<&(dyn ToSql + Sync)> = cfg
+                    .schemas
+                    .iter()
+                    .map(|s| s as &(dyn ToSql + Sync))
+                    .collect();
+                tokio::time::timeout(cfg.query_timeout, client.query(&sql, &param_refs))
+                    .await
+                    .map_err(|_| SdkError::io("schema listing timed out"))?
+                    .map_err(|err| map_pg_error(cfg, "schema listing query failed", &err))?
+            }
+            ResolvedDialect::Redshift => {
+                tokio::time::timeout(cfg.query_timeout, client.query(&sql, &[]))
+                    .await
+                    .map_err(|_| SdkError::io("schema listing timed out"))?
+                    .map_err(|err| map_pg_error(cfg, "schema listing query failed", &err))?
+            }
+        }
+    };
+
+    let mut schemas = Vec::with_capacity(rows.len());
+    for row in rows {
+        let schema: String = row
+            .try_get(0)
+            .map_err(|err| map_pg_error(cfg, "read table_schema", &err))?;
+        schemas.push(schema);
+    }
+    Ok(schemas)
+}
+
+/// Lists tables and views in a single schema using parameterized `WHERE table_schema = $1`.
+pub async fn list_tables_in_schema(
+    cfg: &PgConfig,
+    schema: &str,
+) -> SdkResult<Vec<DiscoveredTable>> {
+    let (client, dialect, _version) = connect_read_only(cfg, false).await?;
+    let sql = pg_list_tables_in_schema_sql(dialect);
+    let rows = tokio::time::timeout(cfg.query_timeout, client.query(sql, &[&schema]))
+        .await
+        .map_err(|_| SdkError::io("schema table listing timed out"))?
+        .map_err(|err| map_pg_error(cfg, "schema table listing query failed", &err))?;
+    parse_discovered_table_rows(cfg, rows)
+}
+
+/// Discovers user tables and views, optionally restricted to `schemas`
+/// (`ANY($1::text[])` on PostgreSQL, scalar `IN ($1, ...)` on Redshift).
+pub async fn discover_tables_in_schemas(
+    cfg: &PgConfig,
+    schemas: Option<&[String]>,
+) -> SdkResult<Vec<DiscoveredTable>> {
+    let (client, dialect, _version) = connect_read_only(cfg, false).await?;
+
+    let rows = match schemas {
+        Some(schema_list) if !schema_list.is_empty() => {
+            let sql = pg_discover_tables_sql(dialect, schema_list.len());
+            match dialect {
+                ResolvedDialect::Postgres => {
+                    tokio::time::timeout(cfg.query_timeout, client.query(&sql, &[&schema_list]))
+                        .await
+                        .map_err(|_| SdkError::io("table discovery timed out"))?
+                        .map_err(|err| map_pg_error(cfg, "table discovery query failed", &err))?
+                }
+                ResolvedDialect::Redshift
+                    if schema_list.len() <= MAX_REDSHIFT_SCHEMA_PUSHDOWN_PARAMS =>
+                {
+                    let param_refs: Vec<&(dyn ToSql + Sync)> = schema_list
+                        .iter()
+                        .map(|s| s as &(dyn ToSql + Sync))
+                        .collect();
+                    tokio::time::timeout(cfg.query_timeout, client.query(&sql, &param_refs))
+                        .await
+                        .map_err(|_| SdkError::io("table discovery timed out"))?
+                        .map_err(|err| map_pg_error(cfg, "table discovery query failed", &err))?
+                }
+                ResolvedDialect::Redshift => {
+                    tokio::time::timeout(cfg.query_timeout, client.query(&sql, &[]))
+                        .await
+                        .map_err(|_| SdkError::io("table discovery timed out"))?
+                        .map_err(|err| map_pg_error(cfg, "table discovery query failed", &err))?
+                }
+            }
+        }
+        _ => {
+            let sql = pg_discover_tables_sql(dialect, 0);
+            tokio::time::timeout(cfg.query_timeout, client.query(&sql, &[]))
+                .await
+                .map_err(|_| SdkError::io("table discovery timed out"))?
+                .map_err(|err| map_pg_error(cfg, "table discovery query failed", &err))?
+        }
+    };
+
+    parse_discovered_table_rows(cfg, rows)
+}
+
+/// Discovers user tables and views in the configured database.
+pub async fn discover_tables(cfg: &PgConfig) -> SdkResult<Vec<DiscoveredTable>> {
+    discover_tables_in_schemas(cfg, None).await
 }
 
 /// Resolves [`TableKind`] for a discovered row, preferring `pg_class.relkind` when present.
