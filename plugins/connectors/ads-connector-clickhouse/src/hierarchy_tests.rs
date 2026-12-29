@@ -300,6 +300,62 @@ fn pre_network_validation_for_discover_v2_and_open() {
 }
 
 #[test]
+fn reveal_and_catalog_helpers_enforce_database_boundaries() {
+    let plugin = make_test_plugin(
+        br#"{"host":"192.0.2.1","port":8123,"databases":["analytics","billing"]}"#,
+    );
+
+    // reveal_bytes rejects system DBs and out-of-scope DBs before any HTTP call
+    for bad_db in ["system", "information_schema", "other_db"] {
+        let segs = vec![ads_types::LocatorSegment::DbRecord {
+            schema: Some(bad_db.to_owned()),
+            table: String::from("users"),
+            row_locator: String::from(r#"{"id":1}"#),
+            column: String::from("email"),
+            byte_range: None,
+        }];
+        let seg_json = serde_json::to_vec(&segs).expect("json");
+        assert_eq!(
+            plugin
+                .reveal_bytes(&seg_json)
+                .expect_err(&format!("reveal should fail for db={bad_db:?}"))
+                .status(),
+            ADS_ERR_INVALID_ARGUMENT
+        );
+    }
+
+    // Defense-in-depth: build_table_child_entries and filter_discovered_tables drop system/out-of-scope DBs
+    let filter =
+        ads_connector_common::filter::PathGlobFilter::compile::<&str>(&[], &[]).expect("filter");
+    let raw_tables = vec![
+        crate::client::DiscoveredTable {
+            database: String::from("analytics"),
+            table: String::from("events"),
+            total_bytes: Some(10),
+        },
+        crate::client::DiscoveredTable {
+            database: String::from("system"),
+            table: String::from("tables"),
+            total_bytes: Some(10),
+        },
+        crate::client::DiscoveredTable {
+            database: String::from("other_db"),
+            table: String::from("secret"),
+            total_bytes: Some(10),
+        },
+    ];
+    let child_entries =
+        crate::build_table_child_entries(&plugin.config, raw_tables.clone(), &filter)
+            .expect("child entries");
+    assert_eq!(child_entries.len(), 1);
+    assert_eq!(child_entries[0].display_name, "events");
+    let filtered_tables =
+        crate::filter_discovered_tables(&plugin.config, raw_tables, &filter, None);
+    assert_eq!(filtered_tables.len(), 1);
+    assert_eq!(filtered_tables[0].table, "events");
+}
+
+#[test]
 fn catalog_queries_never_use_count_star_and_escape_literals() {
     let db_q_all = build_list_databases_query(&[]).expect("db_q_all");
     let db_q_scoped =

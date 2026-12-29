@@ -144,14 +144,18 @@ pub async fn discover_collections_for_databases(
     config: &MongoConfig,
     databases: &[String],
 ) -> SdkResult<Vec<(String, String)>> {
+    let mut unique_dbs: Vec<&str> = databases
+        .iter()
+        .map(String::as_str)
+        .filter(|db| !is_system_database(db))
+        .collect();
+    unique_dbs.sort_unstable();
+    unique_dbs.dedup();
     let mut discovered = Vec::new();
-    for db_name in databases {
-        if is_system_database(db_name) {
-            continue;
-        }
+    for db_name in unique_dbs {
         let collections = list_collections_in_database(client, config, db_name).await?;
         for coll in collections {
-            discovered.push((db_name.clone(), coll));
+            discovered.push((db_name.to_owned(), coll));
         }
     }
     discovered.sort();
@@ -164,17 +168,12 @@ pub async fn discover_collections(
     client: &Client,
     config: &MongoConfig,
 ) -> SdkResult<Vec<(String, String)>> {
-    let db_names = if config.databases.is_empty() {
-        list_databases(client, config).await?
+    if config.databases.is_empty() {
+        let db_names = list_databases(client, config).await?;
+        discover_collections_for_databases(client, config, &db_names).await
     } else {
-        config
-            .databases
-            .iter()
-            .filter(|db| !is_system_database(db))
-            .cloned()
-            .collect()
-    };
-    discover_collections_for_databases(client, config, &db_names).await
+        discover_collections_for_databases(client, config, &config.databases).await
+    }
 }
 
 /// Fetches a keyset batch of documents ordered by `_id ASC` with `_id > last_id` and `limit`.

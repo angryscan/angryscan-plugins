@@ -362,7 +362,7 @@ impl ConnectorPlugin for S3Connector {
 impl S3Connector {
     fn test_connection_detail<C: Fn() -> bool>(&self, is_cancelled: C) -> SdkResult<String> {
         let client = self.client.clone();
-        let prefix = self.config.prefix.clone();
+        let prefix = self.config.normalized_query_prefix();
         let _page = self.runtime.block_on_cancellable(
             client.list_objects_v2(Some(&prefix), None, Some(1), &is_cancelled),
             &is_cancelled,
@@ -597,8 +597,9 @@ impl S3Connector {
         let max_size = effective_max_size(self.config.max_file_size_bytes, ctx_max_file_size);
 
         let norm_cfg_prefix = normalize_relative_path(&self.config.prefix);
+        let cfg_query_prefix = self.config.normalized_query_prefix();
         let root_plans: Vec<(String, String)> = if selected_roots.is_empty() {
-            vec![(String::new(), self.config.prefix.clone())]
+            vec![(String::new(), cfg_query_prefix.clone())]
         } else {
             let cfg_prefix_opt = (!norm_cfg_prefix.is_empty()).then_some(norm_cfg_prefix.as_str());
             let subsumed = subsume_scoped_path_roots(cfg_prefix_opt, selected_roots, false)?;
@@ -616,7 +617,7 @@ impl S3Connector {
                 .into_iter()
                 .map(|root_norm| {
                     let query_prefix = if root_norm.is_empty() {
-                        self.config.prefix.clone()
+                        cfg_query_prefix.clone()
                     } else if has_with_slash.contains(&root_norm)
                         && !has_without_slash.contains(&root_norm)
                     {
@@ -662,13 +663,12 @@ impl S3Connector {
                     {
                         continue;
                     }
-                    if !selected_roots.is_empty() && !norm_cfg_prefix.is_empty() {
-                        if !is_within_path_prefix(&norm_cfg_prefix, &entry.key, false) {
+                    if !norm_cfg_prefix.is_empty() {
+                        let norm_entry_key = normalize_relative_path(&entry.key);
+                        if !is_within_path_prefix(&norm_cfg_prefix, &norm_entry_key, false) {
                             continue;
                         }
-                        if self.config.prefix.ends_with('/')
-                            && !entry.key.starts_with(&self.config.prefix)
-                        {
+                        if self.config.prefix.ends_with('/') && norm_entry_key == norm_cfg_prefix {
                             continue;
                         }
                     }
@@ -735,11 +735,7 @@ impl S3Connector {
         opaque_key: &str,
         opts: &ConnectorOpenOptions<'_>,
     ) -> SdkResult<S3ObjectHandle> {
-        if opaque_key.is_empty() {
-            return Err(SdkError::invalid_argument(
-                "S3 opaque_key must not be empty",
-            ));
-        }
+        self.config.validate_key_within_prefix(opaque_key)?;
         if opts.mode == ConnectorOpenMode::RecordStream {
             return Err(SdkError::unsupported(
                 "S3 file_object connector does not support RecordStream mode",
@@ -802,11 +798,7 @@ impl S3Connector {
         if reader.is_cancelled() {
             return Err(SdkError::cancelled("S3 write cancelled before start"));
         }
-        if req.opaque_key.is_empty() {
-            return Err(SdkError::invalid_argument(
-                "S3 write opaque_key must not be empty",
-            ));
-        }
+        self.config.validate_key_within_prefix(req.opaque_key)?;
 
         // Validate backup_uri capacity STRICTLY BEFORE any remote mutation (CopyObject / PutObject).
         let backup_plan = if req.create_backup_copy {
@@ -817,6 +809,7 @@ impl S3Connector {
                 ));
             }
             let backup_key = format!("{}{ext}", req.opaque_key);
+            self.config.validate_key_within_prefix(&backup_key)?;
             let backup_uri_str = self.config.format_object_uri(&backup_key);
             if backup_uri.capacity() < backup_uri_str.len() {
                 return Err(backup_uri.report_required_len(backup_uri_str.len()));
@@ -2444,6 +2437,126 @@ mod tests {
             .expect("dir root");
         let dir_keys: Vec<String> = sink_dir.items.into_iter().map(|i| i.opaque_key).collect();
         assert_eq!(dir_keys, vec!["corp/hr/inside.txt"]);
+
+        // 3. When config.prefix has a leading '/' (e.g. "/corp/hr/"), objects under corp/hr/ are still emitted
+        //    while literal key "corp/hr" is excluded.
+        let leading_slash_plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "/corp/hr/"
+        }));
+        let mut sink_lead = VecSink::default();
+        leading_slash_plugin
+            .discover_objects_with_roots_sink(
+                0,
+                None,
+                None,
+                &[String::from("corp/hr")],
+                &mut sink_lead,
+            )
+            .expect("leading slash prefix root");
+        let lead_keys: Vec<String> = sink_lead.items.into_iter().map(|i| i.opaque_key).collect();
+        assert_eq!(lead_keys, vec!["corp/hr/inside.txt"]);
+
+        // 4. Empty selected_roots with leading '/' prefix also sends normalized query prefix.
+        let mut sink_empty = VecSink::default();
+        leading_slash_plugin
+            .discover_objects_with_roots_sink(0, None, None, &[], &mut sink_empty)
+            .expect("empty selected_roots with leading slash prefix");
+        let empty_keys: Vec<String> = sink_empty.items.into_iter().map(|i| i.opaque_key).collect();
+        assert_eq!(empty_keys, vec!["corp/hr/inside.txt"]);
+        drop(srv_rt);
+    }
+
+    #[test]
+    fn direct_access_enforces_prefix_traversal_and_backup_ext() {
+        let srv_rt = PluginTokioRuntime::new("s3-mock-da", DEFAULT_WORKER_THREADS).expect("rt");
+        let (port, _) = spawn_mock_s3(&srv_rt, |req| {
+            if req.method == "GET" && req.target.ends_with("/corp/hr/inside.txt") {
+                return MockResp::text(200, "ok").with_header("ETag", "\"e-ok\"");
+            }
+            MockResp::text(404, "<Error><Code>NoSuchKey</Code></Error>")
+        });
+
+        let plugin = make_plugin(&serde_json::json!({
+            "bucket": "corp-data",
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "access_key_id": "ak",
+            "secret_access_key": "sk",
+            "prefix": "/corp/hr/"
+        }));
+
+        // Valid key inside prefix succeeds
+        let handle = plugin
+            .open_object("corp/hr/inside.txt", ConnectorOpenMode::Read)
+            .expect("open inside prefix should succeed");
+        assert_eq!(
+            plugin
+                .get_object_meta(&handle)
+                .expect("meta")
+                .etag_or_inode
+                .as_deref(),
+            Some("\"e-ok\"")
+        );
+
+        // Out-of-prefix and bare trailing-slash prefix keys -> PERMISSION_DENIED
+        for denied in ["corp/hr2/secret.txt", "corp/hr"] {
+            assert_eq!(
+                plugin
+                    .open_object(denied, ConnectorOpenMode::Read)
+                    .expect_err(&format!("open {denied} must be rejected"))
+                    .status(),
+                ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+            );
+        }
+
+        // '..' traversal -> INVALID_ARGUMENT
+        assert_eq!(
+            plugin
+                .open_object("corp/hr/../secret.txt", ConnectorOpenMode::Read)
+                .expect_err("open traversal must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+
+        let payload = b"blocked";
+        let req_out = ConnectorWriteRequest {
+            opaque_key: "corp/hr2/secret.txt",
+            total_bytes: payload.len() as u64,
+            expected_size_bytes: None,
+            expected_mtime_ns: None,
+            expected_etag: None,
+            content_sha256: None,
+            content_type: None,
+            create_backup_copy: false,
+            backup_ext: None,
+        };
+        let mut bbuf = [std::mem::MaybeUninit::uninit(); 64];
+        let mut bslice = MutableSlice::new(&mut bbuf);
+        assert_eq!(
+            plugin
+                .write_object_with_reader(&req_out, &mut mk_reader(payload), &mut bslice)
+                .expect_err("write outside prefix must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        // backup_ext containing '..' traversal -> INVALID_ARGUMENT
+        let req_bad_bak = ConnectorWriteRequest {
+            opaque_key: "corp/hr/inside.txt",
+            create_backup_copy: true,
+            backup_ext: Some("/../../evil.bak"),
+            ..req_out
+        };
+        assert_eq!(
+            plugin
+                .write_object_with_reader(&req_bad_bak, &mut mk_reader(payload), &mut bslice)
+                .expect_err("backup_ext traversal must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
         drop(srv_rt);
     }
 

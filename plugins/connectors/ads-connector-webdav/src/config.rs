@@ -374,6 +374,11 @@ impl WebDavConfig {
                 "WebDAV URI must reference an object path",
             ));
         }
+        if !self.is_within_root_path(&norm) {
+            return Err(SdkError::permission_denied(
+                "WebDAV URI path is outside configured root_path",
+            ));
+        }
         Ok(norm)
     }
 
@@ -552,6 +557,37 @@ mod tests {
         assert!(
             cfg.resolve_uri_to_key("webdav://127.0.0.1:8080/dav/team/report.txt#f")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_uri_to_key_enforces_configured_root_path() {
+        let cfg = WebDavConfig::from_json(
+            br#"{
+                "base_url": "http://127.0.0.1:8080/dav",
+                "root_path": "corp/hr"
+            }"#,
+        )
+        .expect("cfg");
+
+        assert_eq!(
+            cfg.resolve_uri_to_key("webdav://127.0.0.1:8080/dav/corp/hr/doc.txt")
+                .expect("within root_path"),
+            "corp/hr/doc.txt"
+        );
+        let err = cfg
+            .resolve_uri_to_key("webdav://127.0.0.1:8080/dav/corp/hr2/secret.txt")
+            .expect_err("sibling root_path escape must be rejected");
+        assert_eq!(
+            err.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+        let err2 = cfg
+            .resolve_uri_to_key("webdav://127.0.0.1:8080/dav/other/file.txt")
+            .expect_err("outside root_path must be rejected");
+        assert_eq!(
+            err2.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
         );
     }
 

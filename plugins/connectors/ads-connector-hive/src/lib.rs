@@ -279,6 +279,7 @@ impl HiveConnector {
     fn reveal_bytes(&self, segments_json: &[u8]) -> SdkResult<Vec<u8>> {
         let target = parse_reveal_segments(segments_json, Some("Hive"))?;
         let database = target.schema.as_deref().unwrap_or_default();
+        self.config.validate_database_access(database, "database")?;
         let configured_keys = self.config.effective_reveal_columns();
         if configured_keys.is_empty() {
             return Err(SdkError::unsupported(
@@ -362,7 +363,7 @@ impl HiveConnector {
             },
             &is_cancelled,
         )?;
-        let entries = build_table_child_entries(tables, &filter)?;
+        let entries = build_table_child_entries(&self.config, tables, &filter)?;
         paginate_entries_with_cancel(entries, req, is_cancelled, false)
     }
 
@@ -383,7 +384,7 @@ impl HiveConnector {
             || callbacks.is_cancelled(),
         )?;
 
-        let filtered = filter_discovered_tables(tables, filter, selection);
+        let filtered = filter_discovered_tables(&self.config, tables, filter, selection);
         for table in filtered {
             if callbacks.is_cancelled() {
                 return Err(SdkError::cancelled("hive discovery cancelled"));
@@ -769,11 +770,18 @@ fn build_optional_row_locator(
 
 /// Builds table-level [`ConnectorChildEntry`] items for Hive `list_children`.
 pub fn build_table_child_entries(
+    config: &HiveConfig,
     tables: Vec<DiscoveredHiveTable>,
     filter: &PathGlobFilter,
 ) -> SdkResult<Vec<ConnectorChildEntry>> {
     let mut entries = Vec::with_capacity(tables.len());
     for table in tables {
+        if config
+            .validate_database_access(&table.database, "database")
+            .is_err()
+        {
+            continue;
+        }
         let qualified = format!("{}.{}", table.database, table.table);
         if !filter.is_allowed(&qualified) {
             continue;
@@ -795,9 +803,10 @@ pub fn build_table_child_entries(
     Ok(entries)
 }
 
-/// Filters and deduplicates discovered Hive tables against glob `filter` and `selection`.
+/// Filters and deduplicates discovered Hive tables against config scope, glob `filter`, and `selection`.
 #[must_use]
 pub fn filter_discovered_tables(
+    config: &HiveConfig,
     tables: Vec<DiscoveredHiveTable>,
     filter: &PathGlobFilter,
     selection: Option<&HiveRootSelection>,
@@ -805,6 +814,12 @@ pub fn filter_discovered_tables(
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(tables.len());
     for table in tables {
+        if config
+            .validate_database_access(&table.database, "database")
+            .is_err()
+        {
+            continue;
+        }
         if let Some(sel) = selection
             && !sel.matches(&table.table)
         {

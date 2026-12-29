@@ -687,6 +687,18 @@ impl SmbConnector {
                 "SMB file_object connector does not support RecordStream mode",
             ));
         }
+        let stat =
+            self.stat_entry_no_reparse_ancestors(&rel_path, &|| opts.cancel.is_cancelled())?;
+        if stat.is_reparse_point {
+            return Err(SdkError::permission_denied(
+                "SMB opaque_key traverses or points to a reparse point (symlink/junction/DFS)",
+            ));
+        }
+        if stat.is_dir {
+            return Err(SdkError::invalid_argument(
+                "SMB target path is not a regular file",
+            ));
+        }
         let backend = Arc::clone(&self.backend);
         let path_for_async = rel_path.clone();
         let cancel = opts.cancel.clone();
@@ -2333,6 +2345,15 @@ mod tests {
             .expect_err("intermediate reparse point must be rejected");
         assert_eq!(
             err.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        // Direct open_object through intermediate reparse ancestor -> PERMISSION_DENIED
+        let open_rp_err = plugin
+            .open_object("corp/hr/link/secret.txt", ConnectorOpenMode::Read)
+            .expect_err("open_object through intermediate reparse point must be rejected");
+        assert_eq!(
+            open_rp_err.status(),
             ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
         );
 

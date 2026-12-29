@@ -327,6 +327,8 @@ impl ConnectorPlugin for MongoConnector {
         out_buf: &mut MutableSlice<'_>,
     ) -> SdkResult<()> {
         let target = parse_reveal_segments(segments_json)?;
+        self.config
+            .validate_collection_access(&target.database, &target.collection, "locator")?;
         let projection = build_projection_for_dot_path(&target.field_path)?;
         let cfg = self.config.clone();
         let cell = Arc::clone(&self.client);
@@ -463,7 +465,7 @@ impl MongoConnector {
             || callbacks.is_cancelled(),
         )?;
 
-        let filtered = filter_discovered_collections(collections, filter, selection);
+        let filtered = filter_discovered_collections(&self.config, collections, filter, selection);
         for (database, collection) in filtered {
             if callbacks.is_cancelled() {
                 return Err(SdkError::cancelled("mongodb discovery cancelled"));
@@ -652,10 +654,11 @@ pub fn build_collection_child_entries(
     Ok(entries)
 }
 
-/// Filters and deduplicates discovered `MongoDB` `(database, collection)` pairs against glob
-/// `filter` and `selection`.
+/// Filters and deduplicates discovered `MongoDB` `(database, collection)` pairs against config
+/// scope, glob `filter`, and `selection`.
 #[must_use]
 pub fn filter_discovered_collections(
+    config: &MongoConfig,
     collections: Vec<(String, String)>,
     filter: &PathGlobFilter,
     selection: Option<&MongoRootSelection>,
@@ -663,7 +666,10 @@ pub fn filter_discovered_collections(
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(collections.len());
     for (db, coll) in collections {
-        if is_system_collection(&coll) {
+        if config
+            .validate_collection_access(&db, &coll, "collection")
+            .is_err()
+        {
             continue;
         }
         if let Some(sel) = selection

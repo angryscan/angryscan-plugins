@@ -3,6 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use ads_connector_common::hierarchy::{is_within_path_prefix, normalize_relative_path};
 use ads_connector_common::tls::TlsConfig;
 use ads_connector_common::uri::{percent_decode_segment, sanitize_connection_string, sanitize_uri};
 use ads_plugin_sdk::{SdkError, SdkResult};
@@ -297,6 +298,47 @@ impl S3Config {
         sanitize_uri(&raw).into_owned()
     }
 
+    /// Returns `self.prefix` with leading `/` stripped, preserving a trailing `/` when present.
+    #[must_use]
+    pub fn normalized_query_prefix(&self) -> String {
+        let norm = normalize_relative_path(&self.prefix);
+        if norm.is_empty() {
+            String::new()
+        } else if self.prefix.ends_with('/') {
+            format!("{norm}/")
+        } else {
+            norm
+        }
+    }
+
+    /// Validates that an S3 object key has no `..` traversal segments and lies within `self.prefix`.
+    pub fn validate_key_within_prefix(&self, key: &str) -> SdkResult<()> {
+        if key.is_empty() {
+            return Err(SdkError::invalid_argument("S3 key must not be empty"));
+        }
+        if key.split('/').any(|seg| seg == "..") {
+            return Err(SdkError::invalid_argument(
+                "S3 key must not contain '..' path traversal segments",
+            ));
+        }
+        if !self.prefix.is_empty() {
+            let norm_prefix = normalize_relative_path(&self.prefix);
+            if !norm_prefix.is_empty() {
+                if !is_within_path_prefix(&norm_prefix, key, false) {
+                    return Err(SdkError::permission_denied(
+                        "S3 key is outside configured prefix",
+                    ));
+                }
+                if self.prefix.ends_with('/') && normalize_relative_path(key) == norm_prefix {
+                    return Err(SdkError::permission_denied(
+                        "S3 key is outside configured prefix",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Parses an `s3://<bucket>/<key>` or `s3a://<bucket>/<key>` URI, verifying bucket match.
     pub fn resolve_uri_to_key(&self, uri: &str) -> SdkResult<String> {
         let parsed = Url::parse(uri).map_err(|err| {
@@ -332,9 +374,7 @@ impl S3Config {
             return Err(SdkError::invalid_argument("S3 URI is missing object key"));
         }
         let decoded = percent_decode_segment(raw_path)?;
-        if decoded.is_empty() {
-            return Err(SdkError::invalid_argument("S3 URI key must not be empty"));
-        }
+        self.validate_key_within_prefix(&decoded)?;
         Ok(decoded)
     }
 
@@ -518,6 +558,63 @@ mod tests {
                 .is_err()
         );
         assert!(cfg.resolve_uri_to_key("s3://my-bucket/a.txt#frag").is_err());
+    }
+
+    #[test]
+    fn resolve_uri_to_key_enforces_configured_prefix() {
+        let cfg = S3Config::from_json(
+            br#"{
+                "bucket": "my-bucket",
+                "prefix": "/corp/hr/",
+                "access_key_id": "ak",
+                "secret_access_key": "sk"
+            }"#,
+        )
+        .expect("cfg");
+
+        assert_eq!(
+            cfg.resolve_uri_to_key("s3://my-bucket/corp/hr/payroll.csv")
+                .expect("within prefix"),
+            "corp/hr/payroll.csv"
+        );
+        let err = cfg
+            .resolve_uri_to_key("s3://my-bucket/corp/hr2/secret.csv")
+            .expect_err("sibling prefix escape must be rejected");
+        assert_eq!(
+            err.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+        let err2 = cfg
+            .resolve_uri_to_key("s3://my-bucket/other/file.txt")
+            .expect_err("outside prefix must be rejected");
+        assert_eq!(
+            err2.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+        // Trailing '/' in prefix rejects the bare prefix key itself
+        let err_bare = cfg
+            .resolve_uri_to_key("s3://my-bucket/corp/hr")
+            .expect_err("bare prefix key must be rejected when prefix ends with '/'");
+        assert_eq!(
+            err_bare.status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+        // '..' traversal segments (raw or percent-encoded) are rejected
+        let err_trav = cfg
+            .resolve_uri_to_key("s3://my-bucket/corp/hr/..%2Fsecret.csv")
+            .expect_err("encoded '..' traversal must be rejected");
+        assert_eq!(
+            err_trav.status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+        let err_trav_raw = cfg
+            .validate_key_within_prefix("corp/hr/../secret.txt")
+            .expect_err("raw '..' traversal must be rejected");
+        assert_eq!(
+            err_trav_raw.status(),
+            ads_plugin_sdk::error::ADS_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(cfg.normalized_query_prefix(), "corp/hr/");
     }
 
     #[test]

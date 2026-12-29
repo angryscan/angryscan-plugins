@@ -643,7 +643,7 @@ pub fn build_table_child_entries(
             kind: ConnectorChildKind::Table,
             has_children_hint: ConnectorHasChildrenHint::False,
             item_count_hint: None,
-            size_bytes: Some(table.estimated_bytes),
+            size_bytes: (table.estimated_bytes > 0).then_some(table.estimated_bytes),
             opaque_key,
             display_name: table.table,
         });

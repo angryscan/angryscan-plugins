@@ -294,6 +294,7 @@ impl ClickHouseConnector {
     fn reveal_bytes(&self, segments_json: &[u8]) -> SdkResult<Vec<u8>> {
         let target = parse_reveal_segments(segments_json, Some("ClickHouse"))?;
         let database = target.schema.as_deref().unwrap_or_default();
+        self.config.validate_database_access(database, "database")?;
         let configured_keys = self.config.reveal_keys_for(database, &target.table);
         if configured_keys.is_empty() {
             return Err(SdkError::unsupported(
@@ -387,7 +388,7 @@ impl ClickHouseConnector {
                     client.discover_tables_for_databases(&target_dbs, &is_cancelled),
                     &is_cancelled,
                 )?;
-                build_table_child_entries(tables, &filter)?
+                build_table_child_entries(&self.config, tables, &filter)?
             }
         };
 
@@ -415,7 +416,12 @@ impl ClickHouseConnector {
         if is_cancelled() {
             return Err(SdkError::cancelled("clickhouse discovery cancelled"));
         }
-        Ok(filter_discovered_tables(tables, filter, selection))
+        Ok(filter_discovered_tables(
+            &self.config,
+            tables,
+            filter,
+            selection,
+        ))
     }
 
     fn emit_discovered_tables(
@@ -775,11 +781,18 @@ pub fn build_database_child_entries(
 
 /// Builds table-level [`ConnectorChildEntry`] items for `ClickHouse` `list_children`.
 pub fn build_table_child_entries(
+    config: &ClickHouseConfig,
     tables: Vec<DiscoveredTable>,
     filter: &PathGlobFilter,
 ) -> SdkResult<Vec<ConnectorChildEntry>> {
     let mut entries = Vec::with_capacity(tables.len());
     for table in tables {
+        if config
+            .validate_database_access(&table.database, "database")
+            .is_err()
+        {
+            continue;
+        }
         let qualified = format!("{}.{}", table.database, table.table);
         if !filter.is_allowed(&qualified) {
             continue;
@@ -801,9 +814,10 @@ pub fn build_table_child_entries(
     Ok(entries)
 }
 
-/// Filters and deduplicates discovered `ClickHouse` tables against glob `filter` and `selection`.
+/// Filters and deduplicates discovered `ClickHouse` tables against config scope, glob `filter`, and `selection`.
 #[must_use]
 pub fn filter_discovered_tables(
+    config: &ClickHouseConfig,
     tables: Vec<DiscoveredTable>,
     filter: &PathGlobFilter,
     selection: Option<&ClickHouseRootSelection>,
@@ -811,6 +825,12 @@ pub fn filter_discovered_tables(
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(tables.len());
     for table in tables {
+        if config
+            .validate_database_access(&table.database, "database")
+            .is_err()
+        {
+            continue;
+        }
         if let Some(sel) = selection
             && !sel.matches(&table.database, &table.table)
         {

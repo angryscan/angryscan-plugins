@@ -157,7 +157,13 @@ fn check_selected_roots_limits(roots: &[String]) -> SdkResult<()> {
 
 /// Validates an opaque Connector ABI v1.5 key (either a JSON object key or a path key).
 pub fn validate_opaque_key(key: &str, field_name: &str) -> SdkResult<()> {
-    if key.trim().starts_with('{') {
+    let trimmed = key.trim();
+    if trimmed.starts_with('{')
+        && matches!(
+            serde_json::from_str::<serde_json::Value>(trimmed),
+            Ok(serde_json::Value::Object(_))
+        )
+    {
         let _ = validate_json_object_key(key, field_name)?;
         Ok(())
     } else {
@@ -319,11 +325,6 @@ pub fn validate_path_key(key: &str, field_name: &str) -> SdkResult<()> {
     if key.is_empty() || key.trim().is_empty() {
         return Err(SdkError::invalid_argument(format!(
             "{field_name} must not be empty or whitespace-only"
-        )));
-    }
-    if key.trim().starts_with('{') {
-        return Err(SdkError::invalid_argument(format!(
-            "{field_name} path key must not start with '{{'"
         )));
     }
 
@@ -1124,13 +1125,12 @@ mod tests {
         let bad_json_keys = [
             // Leading / trailing whitespace around JSON object
             " {\"db\":\"app\"}",
+            " {\"schema\":\"hr\"}",
             "{\"db\":\"app\"} ",
             "\t{\"db\":\"app\"}",
-            // Invalid JSON or non-object
-            "{not-json}",
-            "{\"db\":",
             // Decoded NUL / CR / LF inside JSON strings or keys
             "{\"db\":\"app\\u0000\"}",
+            "{\"schema\":\"a\\u0000\"}",
             "{\"db\":\"app\\n\"}",
             "{\"db\":\"app\\r\"}",
             "{\"db\\u0000\":\"app\"}",
@@ -1139,6 +1139,7 @@ mod tests {
             // Forbidden override / secret keys (top-level, nested, mixed case)
             "{\"endpoint\":\"http://evil\"}",
             "{\"ENDPOINTS\":[\"http://evil\"]}",
+            "{\"host\":\"evil\"}",
             "{\"host\":\"evil.local\"}",
             "{\"hosts\":[\"evil.local\"]}",
             "{\"url\":\"http://evil\"}",
@@ -1161,7 +1162,8 @@ mod tests {
             "{\"credentials\":\"c\"}",
             "{\"db\":\"app\",\"meta\":{\"Password\":\"leaked\"}}",
             "{\"db\":\"app\",\"arr\":[{\"Host\":\"evil\"}]}",
-            // Duplicate keys attempting to smuggle control chars in overwritten value
+            // Duplicate keys attempting to smuggle control chars or override values
+            "{\"schema\":\"a\",\"schema\":\"b\"}",
             "{\"db\":\"a\\u0000b\",\"db\":\"safe\"}",
             "{\"db\":\"app\",\"meta\":{\"k\":\"bad\\n\",\"k\":\"ok\"}}",
         ];
@@ -1175,10 +1177,29 @@ mod tests {
             );
         }
 
-        // Path validator must reject JSON-like keys starting with '{'
-        let err = validate_path_key("{\"db\":\"app\"}", "parent_key")
-            .expect_err("path validator must reject JSON key");
-        assert_eq!(err.kind(), Some(SdkErrorKind::InvalidArgument));
+        // Non-JSON / malformed JSON strings are rejected by validate_json_object_key
+        for malformed in ["{not-json}", "{\"db\":"] {
+            let err = validate_json_object_key(malformed, "selected_roots").unwrap_err();
+            assert_eq!(
+                err.kind(),
+                Some(SdkErrorKind::InvalidArgument),
+                "wrong error kind for malformed JSON key {malformed:?}"
+            );
+        }
+
+        // Valid Windows/SMB folder names starting with '{' (e.g. {GUID}) pass path and opaque validation
+        for brace_path in ["{GUID}", "{1234-5678}/file.txt"] {
+            validate_path_key(brace_path, "selected_roots")
+                .unwrap_or_else(|e| panic!("expected valid path key {brace_path:?}: {e}"));
+            validate_opaque_key(brace_path, "selected_roots")
+                .unwrap_or_else(|e| panic!("expected valid opaque key {brace_path:?}: {e}"));
+        }
+        let subsumed_braces = subsume_path_roots(
+            &[String::from("{GUID}"), String::from("{1234-5678}/file.txt")],
+            false,
+        )
+        .expect("subsume brace path roots");
+        assert_eq!(subsumed_braces, vec!["{GUID}", "{1234-5678}/file.txt"]);
 
         // Safe DB JSON object key passes
         let map = validate_json_object_key(

@@ -270,10 +270,14 @@ impl ConnectorPlugin for PostgresConnector {
         out_buf: &mut MutableSlice<'_>,
     ) -> SdkResult<()> {
         let target = parse_reveal_segments(segments_json, None)?;
+        let schema = target.schema.as_deref().ok_or_else(|| {
+            SdkError::invalid_argument("postgres reveal locator must specify schema")
+        })?;
+        self.config.validate_schema_allowed(schema, "schema")?;
         let cfg = self.config.clone();
         let value = self.runtime.block_on(fetch_reveal_value(
             &cfg,
-            target.schema.as_deref(),
+            Some(schema),
             &target.table,
             &target.column,
             &target.keys,

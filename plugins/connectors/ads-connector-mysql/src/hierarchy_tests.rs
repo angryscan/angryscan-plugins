@@ -282,8 +282,11 @@ fn list_children_mapping_pagination_prefix_filter_and_cursor_binding() {
         e.kind == ConnectorChildKind::Table
             && e.has_children_hint == ConnectorHasChildrenHint::False
             && e.item_count_hint.is_none()
-            && e.size_bytes.is_some()
     }));
+    assert_eq!(entries[0].size_bytes, Some(1024));
+    assert_eq!(entries[1].size_bytes, None);
+    assert_eq!(entries[2].size_bytes, Some(2048));
+    assert_eq!(entries[3].size_bytes, Some(512));
 
     let page1 = paginate_entries_with_cancel(
         entries.clone(),

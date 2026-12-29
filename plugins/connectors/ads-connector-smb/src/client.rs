@@ -367,6 +367,24 @@ impl RealSmbBackend {
         client: &Arc<Client>,
         file: &File,
     ) -> SdkResult<OpenedSmbMeta> {
+        let basic: FileBasicInformation = match file.query_info().await {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(self
+                    .map_and_maybe_invalidate(client, &e, "SMB query FileBasicInformation failed")
+                    .await);
+            }
+        };
+        self.query_open_file_meta_with_basic(client, file, &basic)
+            .await
+    }
+
+    async fn query_open_file_meta_with_basic(
+        &self,
+        client: &Arc<Client>,
+        file: &File,
+        basic: &FileBasicInformation,
+    ) -> SdkResult<OpenedSmbMeta> {
         let standard: FileStandardInformation = match file.query_info().await {
             Ok(v) => v,
             Err(e) => {
@@ -376,14 +394,6 @@ impl RealSmbBackend {
                         &e,
                         "SMB query FileStandardInformation failed",
                     )
-                    .await);
-            }
-        };
-        let basic: FileBasicInformation = match file.query_info().await {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(self
-                    .map_and_maybe_invalidate(client, &e, "SMB query FileBasicInformation failed")
                     .await);
             }
         };
@@ -445,10 +455,10 @@ impl SmbBackend for RealSmbBackend {
         Box::pin(async move {
             let client = self.get_or_connect_client().await?;
             let dir_unc = self.path_unc(rel_dir)?;
-            let resource = match client
-                .create_file(&dir_unc, &FileCreateArgs::make_list_dir())
-                .await
-            {
+            let base_args = FileCreateArgs::make_list_dir();
+            let dir_opts = base_args.options().with_open_reparse_point(true);
+            let dir_args = base_args.with_options(dir_opts);
+            let resource = match client.create_file(&dir_unc, &dir_args).await {
                 Ok(r) => r,
                 Err(e) => {
                     return Err(self
@@ -460,6 +470,25 @@ impl SmbBackend for RealSmbBackend {
                 close_resource(resource).await;
                 return Err(SdkError::invalid_argument("SMB path is not a directory"));
             };
+            let basic: FileBasicInformation = match dir.query_info().await {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = dir.close().await;
+                    return Err(self
+                        .map_and_maybe_invalidate(
+                            &client,
+                            &e,
+                            "SMB query directory FileBasicInformation failed",
+                        )
+                        .await);
+                }
+            };
+            if basic.file_attributes.reparse_point() {
+                let _ = dir.close().await;
+                return Err(SdkError::permission_denied(
+                    "SMB directory is a reparse point / symlink",
+                ));
+            }
             let dir = Arc::new(dir);
             let mut stream =
                 match Directory::query::<FileIdBothDirectoryInformation>(&dir, "*").await {
@@ -514,14 +543,15 @@ impl SmbBackend for RealSmbBackend {
         Box::pin(async move {
             let client = self.get_or_connect_client().await?;
             let file_unc = self.path_unc(rel_path)?;
-            let args =
-                FileCreateArgs::make_open_existing(FileAccessMask::new().with_generic_read(true))
-                    .with_share_access(
-                        ShareAccessFlags::new()
-                            .with_read(true)
-                            .with_write(true)
-                            .with_delete(true),
-                    );
+            let base_args =
+                FileCreateArgs::make_open_existing(FileAccessMask::new().with_generic_read(true));
+            let open_opts = base_args.options().with_open_reparse_point(true);
+            let args = base_args.with_options(open_opts).with_share_access(
+                ShareAccessFlags::new()
+                    .with_read(true)
+                    .with_write(true)
+                    .with_delete(true),
+            );
             let resource = match client.create_file(&file_unc, &args).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -536,7 +566,29 @@ impl SmbBackend for RealSmbBackend {
                     "SMB target path is not a regular file",
                 ));
             };
-            let meta = match self.query_open_file_meta(&client, &file).await {
+            let basic: FileBasicInformation = match file.query_info().await {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = file.close().await;
+                    return Err(self
+                        .map_and_maybe_invalidate(
+                            &client,
+                            &e,
+                            "SMB query FileBasicInformation failed",
+                        )
+                        .await);
+                }
+            };
+            if basic.file_attributes.reparse_point() {
+                let _ = file.close().await;
+                return Err(SdkError::permission_denied(
+                    "SMB file is a reparse point / symlink",
+                ));
+            }
+            let meta = match self
+                .query_open_file_meta_with_basic(&client, &file, &basic)
+                .await
+            {
                 Ok(m) => m,
                 Err(err) => {
                     let _ = file.close().await;

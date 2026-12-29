@@ -727,6 +727,11 @@ impl WebDavConnector {
                 "WebDAV opaque_key must not be empty",
             ));
         }
+        if !self.config.is_within_root_path(&rel_path) {
+            return Err(SdkError::permission_denied(
+                "WebDAV opaque_key is outside configured root_path",
+            ));
+        }
         if opts.mode == ConnectorOpenMode::RecordStream {
             return Err(SdkError::unsupported(
                 "WebDAV file_object connector does not support RecordStream mode",
@@ -793,6 +798,11 @@ impl WebDavConnector {
         if rel_path.is_empty() {
             return Err(SdkError::invalid_argument(
                 "WebDAV write opaque_key must not be empty",
+            ));
+        }
+        if !self.config.is_within_root_path(&rel_path) {
+            return Err(SdkError::permission_denied(
+                "WebDAV write opaque_key is outside configured root_path",
             ));
         }
 
@@ -2243,6 +2253,44 @@ mod tests {
             "0 HTTP requests must be made for invalid or mismatched cursors"
         );
         drop(srv_rt);
+    }
+
+    #[test]
+    fn direct_access_rejects_keys_outside_configured_root_path() {
+        let plugin = make_plugin(&serde_json::json!({
+            "base_url": "http://127.0.0.1:9/dav",
+            "root_path": "corp/hr"
+        }));
+
+        assert_eq!(
+            plugin
+                .open_object("corp/hr2/secret.txt", ConnectorOpenMode::Read)
+                .expect_err("open outside root_path must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
+
+        let payload = b"blocked";
+        let req_out = ConnectorWriteRequest {
+            opaque_key: "corp/hr2/secret.txt",
+            total_bytes: payload.len() as u64,
+            expected_size_bytes: None,
+            expected_mtime_ns: None,
+            expected_etag: None,
+            content_sha256: None,
+            content_type: None,
+            create_backup_copy: false,
+            backup_ext: None,
+        };
+        let mut bbuf = [std::mem::MaybeUninit::uninit(); 64];
+        let mut bslice = MutableSlice::new(&mut bbuf);
+        assert_eq!(
+            plugin
+                .write_object_with_reader(&req_out, &mut slice_reader(payload), &mut bslice)
+                .expect_err("write outside root_path must be rejected")
+                .status(),
+            ads_plugin_sdk::error::ADS_ERR_PERMISSION_DENIED
+        );
     }
 
     #[test]

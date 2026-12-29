@@ -212,6 +212,38 @@ fn pre_network_validation_for_discover_v2_and_open() {
 }
 
 #[test]
+fn fetch_locator_slice_rejects_system_and_out_of_scope_collections_before_network() {
+    let plugin = make_test_plugin(
+        br#"{"connection_uri":"mongodb://192.0.2.1:27017/","databases":["app","billing"]}"#,
+    );
+
+    for (bad_db, bad_coll) in [
+        ("admin", "users"),
+        ("local", "oplog"),
+        ("app", "system.views"),
+        ("other_db", "users"),
+    ] {
+        let segs = vec![ads_types::LocatorSegment::DbRecord {
+            schema: Some(bad_db.to_owned()),
+            table: bad_coll.to_owned(),
+            row_locator: String::from(r#"{"_id":{"$oid":"507f1f77bcf86cd799439011"}}"#),
+            column: String::from("email"),
+            byte_range: None,
+        }];
+        let seg_json = serde_json::to_vec(&segs).expect("json");
+        let mut buf = [std::mem::MaybeUninit::uninit(); 64];
+        let mut slice = ads_plugin_sdk::traits::MutableSlice::new(&mut buf);
+        assert_eq!(
+            plugin
+                .fetch_locator_slice("mongodb://192.0.2.1:27017/", &seg_json, &mut slice)
+                .expect_err(&format!("reveal should fail for {bad_db}.{bad_coll}"))
+                .status(),
+            ADS_ERR_INVALID_ARGUMENT
+        );
+    }
+}
+
+#[test]
 fn configured_databases_list_children_is_least_privilege_without_network() {
     let plugin = make_test_plugin(
         br#"{"connection_uri":"mongodb://192.0.2.1:27017/","databases":["crm","app","admin","app","billing"]}"#,
@@ -302,11 +334,12 @@ fn selected_roots_subsumption_pruning_deduplication_and_no_count_documents() {
         (String::from("app"), String::from("events")),
         (String::from("app"), String::from("cache_tmp")),
         (String::from("app"), String::from("system.profile")),
+        (String::from("admin"), String::from("users")),
         (String::from("billing"), String::from("invoices")),
         (String::from("billing"), String::from("payments")),
         (String::from("crm"), String::from("leads")),
     ];
-    let kept = filter_discovered_collections(catalog, &filter, Some(&sel));
+    let kept = filter_discovered_collections(&cfg, catalog, &filter, Some(&sel));
     assert_eq!(
         kept,
         vec![

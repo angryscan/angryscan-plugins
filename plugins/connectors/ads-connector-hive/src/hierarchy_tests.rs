@@ -201,6 +201,25 @@ fn pre_network_validation_for_discover_v2_and_open() {
             "open_key={bad_open:?}"
         );
     }
+
+    // reveal_bytes rejects out-of-scope / system databases before connecting
+    for bad_db in ["other", "system"] {
+        let segs = vec![ads_types::LocatorSegment::DbRecord {
+            schema: Some(bad_db.to_owned()),
+            table: String::from("orders"),
+            row_locator: String::from(r#"{"id":1}"#),
+            column: String::from("email"),
+            byte_range: None,
+        }];
+        let seg_json = serde_json::to_vec(&segs).expect("json");
+        assert_eq!(
+            plugin
+                .reveal_bytes(&seg_json)
+                .expect_err(&format!("reveal should fail for db={bad_db:?}"))
+                .status(),
+            ADS_ERR_INVALID_ARGUMENT
+        );
+    }
 }
 
 #[test]
@@ -239,9 +258,13 @@ fn selected_roots_subsumption_pruning_and_deduplication() {
             database: String::from("dw"),
             table: String::from("tmp_stage"),
         },
+        DiscoveredHiveTable {
+            database: String::from("other_db"),
+            table: String::from("orders"),
+        },
     ];
 
-    let kept = filter_discovered_tables(catalog_rows.clone(), &filter, Some(&sel_tables));
+    let kept = filter_discovered_tables(&cfg, catalog_rows.clone(), &filter, Some(&sel_tables));
     let names: Vec<&str> = kept.iter().map(|t| t.table.as_str()).collect();
     assert_eq!(names, vec!["orders", "customers"]);
 
@@ -252,7 +275,7 @@ fn selected_roots_subsumption_pruning_and_deduplication() {
         ])
         .expect("valid db root");
     assert_eq!(sel_all, HiveRootSelection::AllTables);
-    let kept_all = filter_discovered_tables(catalog_rows, &filter, Some(&sel_all));
+    let kept_all = filter_discovered_tables(&cfg, catalog_rows, &filter, Some(&sel_all));
     let all_names: Vec<&str> = kept_all.iter().map(|t| t.table.as_str()).collect();
     assert_eq!(all_names, vec!["orders", "customers", "audit_log"]);
 }
@@ -266,18 +289,25 @@ fn list_children_mapping_pagination_prefix_filter_and_no_count_star() {
         "Hive sql_gen must not contain COUNT(*)"
     );
 
+    let cfg = HiveConfig::from_json(br#"{"host":"192.0.2.1","database":"dw","username":"ro"}"#)
+        .expect("cfg");
     let filter = PathGlobFilter::compile(&[], &[String::from("dw.tmp_*")]).expect("filter");
     let mk = |name: &str| DiscoveredHiveTable {
         database: String::from("dw"),
         table: String::from(name),
     };
     let entries = build_table_child_entries(
+        &cfg,
         vec![
             mk("ord_a"),
             mk("ord_b"),
             mk("ord_c"),
             mk("customers"),
             mk("tmp_stage"),
+            DiscoveredHiveTable {
+                database: String::from("other_db"),
+                table: String::from("secret"),
+            },
         ],
         &filter,
     )

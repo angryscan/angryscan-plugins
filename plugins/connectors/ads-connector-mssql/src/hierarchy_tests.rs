@@ -201,6 +201,32 @@ fn pre_network_validation_for_discover_v2_and_open() {
             "open_key={bad_open:?}"
         );
     }
+
+    // fetch_locator_slice rejects system schemas, out-of-scope schemas, and missing schema before connecting
+    for bad_schema in [
+        Some("sys"),
+        Some("INFORMATION_SCHEMA"),
+        Some("finance"),
+        None,
+    ] {
+        let segs = vec![ads_types::LocatorSegment::DbRecord {
+            schema: bad_schema.map(str::to_owned),
+            table: String::from("users"),
+            row_locator: String::from(r#"{"id":1}"#),
+            column: String::from("email"),
+            byte_range: None,
+        }];
+        let seg_json = serde_json::to_vec(&segs).expect("json");
+        let mut buf = [std::mem::MaybeUninit::uninit(); 64];
+        let mut slice = ads_plugin_sdk::traits::MutableSlice::new(&mut buf);
+        assert_eq!(
+            plugin
+                .fetch_locator_slice("mssql://192.0.2.1/erp", &seg_json, &mut slice)
+                .expect_err(&format!("reveal should fail for schema={bad_schema:?}"))
+                .status(),
+            ADS_ERR_INVALID_ARGUMENT
+        );
+    }
 }
 
 #[test]
